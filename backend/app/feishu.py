@@ -109,6 +109,40 @@ def update_card(message_id: str, card: dict) -> None:
         logger.warning("更新卡片失败 message_id=%s: %s", message_id, data)
 
 
+def delay_update_card(token: str, card: dict) -> bool:
+    """延时更新用户交互过的卡片（回调 token，30 分钟内有效，最多用 2 次）。
+
+    用户点过按钮的卡片，PATCH /im/v1/messages 返回成功但客户端不再刷新；
+    飞书要求改用本接口，且必须在回调响应发出之后调用。返回 True=成功。
+    """
+    token_ = get_tenant_token()
+    resp = httpx.post(
+        f"{BASE}/interactive/v1/card/update",
+        headers={"Authorization": f"Bearer {token_}"},
+        json={"token": token, "card": card},
+        timeout=10,
+    )
+    data = resp.json()
+    if data.get("code") != 0:
+        logger.warning("延时更新卡片失败: %s", data)
+        return False
+    return True
+
+
+def refresh_cards(message_ids, card: dict, card_token: str = "", acted_mid: str = "") -> None:
+    """把一组审批卡片刷成同一内容。
+
+    acted_mid 是管理员刚点过的那张：有 card_token 时走延时更新；其余卡片（其他管理员的）走 PATCH。
+    """
+    for mid in message_ids:
+        try:
+            if card_token and mid == acted_mid and delay_update_card(card_token, card):
+                continue
+            update_card(mid, card)
+        except Exception:
+            logger.exception("更新审批卡片失败: %s", mid)
+
+
 def _json(obj) -> str:
     import json
     return json.dumps(obj, ensure_ascii=False)

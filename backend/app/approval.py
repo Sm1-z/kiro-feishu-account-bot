@@ -123,16 +123,20 @@ class ApprovalService:
 
     # ---- 通知（卡片更新 + 通知申请人）----
 
-    def notify_after_execution(self, req: Request, reviewer_name: str) -> None:
-        """执行后更新审批卡片 + 通知申请人。失败不影响主流程。"""
+    def notify_after_execution(self, req: Request, reviewer_name: str,
+                               card_token: str = "", acted_mid: str = "") -> None:
+        """执行后更新审批卡片 + 通知申请人。失败不影响主流程。
+
+        card_token / acted_mid：来自飞书卡片回调，管理员点过的那张卡片要用延时更新才能刷新。
+        """
         ok = req.status == EXECUTED
         res = req.result or {}
         detail = res.get("warning", "") if ok else res.get("error", "执行失败")
         try:
             final = cards.build_final_card(req.type, req.user_name, req.payload,
                                            reviewer_name, approved=ok, detail=detail)
-            for mid in req.notify_message_ids:
-                feishu.update_card(mid, final)
+            feishu.refresh_cards(req.notify_message_ids, final,
+                                 card_token=card_token, acted_mid=acted_mid)
         except Exception:
             logger.exception("更新审批卡片失败: %s", req.request_id)
         try:

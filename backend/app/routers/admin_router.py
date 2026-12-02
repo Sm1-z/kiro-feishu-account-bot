@@ -23,9 +23,9 @@ from app.schemas import (
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
-def _run_execution(request_id: str, reviewer_name: str):
+def _run_execution(request_id: str, reviewer_name: str, resume: bool = False):
     svc = ApprovalService()
-    req = svc.execute_approved(request_id)
+    req = svc.execute_approved(request_id, resume=resume)
     if req:
         svc.notify_after_execution(req, reviewer_name)
 
@@ -44,6 +44,25 @@ def approve(request_id: str, admin: CurrentUser = Depends(require_admin)):
     threading.Thread(target=_run_execution, args=(request_id, admin.name),
                      daemon=True).start()
     return {"request_id": request_id, "status": "approved", "message": "已受理，正在执行"}
+
+
+@router.post("/requests/{request_id}/retry")
+def retry(request_id: str, admin: CurrentUser = Depends(require_admin)):
+    """重新执行失败的开通 / 调上限申请，或卡在 approved 超过 2 分钟的申请（执行中途服务重启）。
+
+    条件更新抢占防重复点击，写 retry 审计记录，后台执行。开通重试时 IDC 里已有同名用户，
+    只有邮箱与本申请一致才接着往下做，否则失败并说明原因。
+    """
+    from app.approval import RetryRefused
+
+    svc = ApprovalService()
+    try:
+        svc.claim_retry(request_id, admin.open_id, admin.name)
+    except RetryRefused as exc:
+        raise HTTPException(exc.status_code, exc.message)
+    threading.Thread(target=_run_execution, args=(request_id, admin.name, True),
+                     daemon=True).start()
+    return {"request_id": request_id, "status": "approved", "message": "已受理，正在重新执行"}
 
 
 @router.post("/requests/{request_id}/reject")

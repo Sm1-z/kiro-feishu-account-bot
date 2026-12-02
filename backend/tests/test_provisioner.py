@@ -163,3 +163,87 @@ def test_retry_seats_reports_per_user():
         res = P.retry_seats(["u1", "u2"])
     assert res[0]["success"] is True
     assert res[1]["success"] is False and "没有空余席位" in res[1]["error"]
+
+
+# ---- #2 重试接管同名用户：邮箱必须一致 ----
+
+def _conflict(op="CreateUser"):
+    return ClientError({"Error": {"Code": "ConflictException", "Message": "exists"}}, op)
+
+
+def _not_found(op):
+    return ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "nf"}}, op)
+
+
+def test_provision_adopt_existing_same_email_case_insensitive(idc):
+    idc.create_user.side_effect = _conflict()
+    idc.get_user_id.return_value = {"UserId": "uid-old"}
+    idc.describe_user.return_value = {"UserName": "zhangsan", "Emails": [{"Value": "L@X.com"}]}
+    with patch("app.provisioner.pool.add_member", return_value=True), \
+         patch("app.provisioner.pool.assign_seat", return_value=(True, "AUTO")):
+        r = P.provision("zhangsan", "l@x.com", "De", "Li", "team-a", adopt_existing=True)
+    assert r.success is True and r.user_id == "uid-old"
+    assert r.steps_succeeded[0] == "user_exists"
+
+
+def test_provision_adopt_existing_email_mismatch_refuses(idc):
+    idc.create_user.side_effect = _conflict()
+    idc.get_user_id.return_value = {"UserId": "uid-other"}
+    idc.describe_user.return_value = {"UserName": "zhangsan", "Emails": [{"Value": "other@y.com"}]}
+    with patch("app.provisioner.pool.add_member") as add:
+        r = P.provision("zhangsan", "l@x.com", "De", "Li", "team-a", adopt_existing=True)
+    assert r.success is False and r.error_step == "create_user"
+    assert "不一致" in r.error and "other@y.com" in r.error
+    idc.create_group_membership.assert_not_called()
+    add.assert_not_called()
+
+
+# ---- #1 / #16 IDC 查询 ----
+
+def test_group_exists(idc):
+    assert P.group_exists("team-a") is True
+    idc.get_group_id.side_effect = _not_found("GetGroupId")
+    assert P.group_exists("no-such-group") is False
+    idc.get_group_id.side_effect = ClientError({"Error": {"Code": "ThrottlingException", "Message": "t"}},
+                                               "GetGroupId")
+    with pytest.raises(ClientError):
+        P.group_exists("team-a")
+
+
+def test_idc_username_by_email(idc):
+    idc.get_user_id.return_value = {"UserId": "uid-ava"}
+    idc.describe_user.return_value = {"UserName": "avamd@amazon.com"}
+    assert P.idc_username_by_email("AVAMD@Amazon.com") == "avamd@amazon.com"
+    alt = idc.get_user_id.call_args.kwargs["AlternateIdentifier"]["UniqueAttribute"]
+    assert alt == {"AttributePath": "emails.value", "AttributeValue": "AVAMD@Amazon.com"}
+    idc.get_user_id.side_effect = _not_found("GetUserId")
+    assert P.idc_username_by_email("nobody@x.com") is None
+
+
+# ---- #4 回收不在池里的账号 ----
+
+def test_bulk_cancel_orphan_not_in_pool_and_idc_user_gone():
+    """不在池里（remove_member 幂等）且 IDC 用户已被删：仍算成功，映射照样删。"""
+    client = MagicMock()
+    client.delete_user.side_effect = _not_found("DeleteUser")
+    session = MagicMock()
+    session.client.return_value = client
+    mapping = MagicMock()
+    with patch("app.provisioner.get_session", return_value=session), \
+         patch("app.provisioner.get_identity_store_id", return_value="d-1"), \
+         patch("app.mapping_store.MappingStore", return_value=mapping), \
+         patch("app.provisioner.pool.list_limits", return_value=[]), \
+         patch("app.provisioner.pool.remove_member") as rm:
+        res = P.bulk_cancel(["u-orphan"])
+    assert res == [{"user_id": "u-orphan", "success": True, "error": ""}]
+    rm.assert_called_once_with("u-orphan")
+    mapping.delete.assert_called_once_with("u-orphan")
+
+
+def test_remove_member_not_in_pool_is_success():
+    """回收不在池里的账号：DeleteAssignment 返回 not_found 视为成功，不报错。"""
+    from app import pool
+    from app.kiro_api import KiroApiError
+    with patch("app.pool.kiro_api.cps",
+               side_effect=KiroApiError("DeleteAssignment", 404, "not_found", "no assignment")):
+        pool.remove_member("u-orphan")  # 不抛异常

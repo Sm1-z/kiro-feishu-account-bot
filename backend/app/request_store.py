@@ -15,7 +15,7 @@
     request_id    (PK)   uuid
     user_open_id         申请人飞书 open_id
     user_name            申请人飞书姓名（快照）
-    type                 apply / limit_change / limit_set / deactivate / recycle / reactivate / seat_retry
+    type                 apply / limit_change / limit_set / deactivate / recycle / reactivate / seat_retry / retry
     status               pending / approved / executed / failed / rejected
     payload              申请详情（dict）
     result               执行结果（dict：user_id+steps 或 error）
@@ -24,6 +24,8 @@
     review_comment
     notify_message_ids   飞书审批卡片 message_id 列表（审批后更新卡片用）
     created_at / reviewed_at
+    exec_started_at      最近一次开始执行的时间（通过 / 重试 / 中断恢复时写入）；
+                         approved 状态下据此判断执行是否卡住（旧记录没有这个字段，回退用 reviewed_at）
 """
 from __future__ import annotations
 
@@ -51,6 +53,7 @@ DEACTIVATE = "deactivate"        # 管理员停用 = 移出积分池（保留 ID
 RECYCLE = "recycle"              # 管理员回收（移出池 + 删 IDC 用户 + 删映射；即时执行，纯审计记录）
 REACTIVATE = "reactivate"        # 管理员恢复 = 重新加入积分池（即时执行，纯审计记录）
 SEAT_RETRY = "seat_retry"        # 管理员对「等待席位」账号重新分配席位（预付池；纯审计记录）
+RETRY = "retry"                  # 重新执行失败 / 卡住的申请（管理员点重试或启动时自动恢复；纯审计记录）
 
 
 def _now() -> int:
@@ -76,6 +79,7 @@ class Request:
     notify_message_ids: list = field(default_factory=list)
     created_at: int = field(default_factory=_now)
     reviewed_at: int = 0
+    exec_started_at: int = 0
 
     def to_item(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v not in (None, "")}
@@ -84,7 +88,7 @@ class Request:
     def from_item(cls, item: dict) -> "Request":
         known = set(cls.__dataclass_fields__)
         data = {k: v for k, v in item.items() if k in known}
-        for tk in ("created_at", "reviewed_at"):
+        for tk in ("created_at", "reviewed_at", "exec_started_at"):
             if tk in data and data[tk] is not None:
                 data[tk] = int(data[tk])
         return cls(**data)
@@ -138,6 +142,30 @@ class RequestStore:
                 ConditionExpression="#status = :from",
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
+            )
+            return True
+        except self._table.meta.client.exceptions.ConditionalCheckFailedException:
+            return False
+
+    def claim_stale_approved(self, request_id: str, older_than: int) -> bool:
+        """抢占一条卡在 approved 的申请重新执行：仅当最近一次开始执行已超过 older_than 秒。
+
+        条件更新（与 transition 同理防重）：多个实例同时恢复 / 管理员连点「重试」，只有一个成功，
+        成功后 exec_started_at 刷成现在，其余的因条件不满足返回 False。
+        旧记录没有 exec_started_at，回退用 reviewed_at 判断。
+        """
+        now = _now()
+        try:
+            self._table.update_item(
+                Key={"request_id": request_id},
+                UpdateExpression="SET #es = :now",
+                ConditionExpression=(
+                    "#status = :ap AND ((#es > :zero AND #es < :cut) OR "
+                    "((attribute_not_exists(#es) OR #es = :zero) AND #ra < :cut))"),
+                ExpressionAttributeNames={"#status": "status", "#es": "exec_started_at",
+                                          "#ra": "reviewed_at"},
+                ExpressionAttributeValues={":ap": APPROVED, ":now": now, ":zero": 0,
+                                           ":cut": now - older_than},
             )
             return True
         except self._table.meta.client.exceptions.ConditionalCheckFailedException:

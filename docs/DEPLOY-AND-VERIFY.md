@@ -135,6 +135,7 @@ python infra/create_table.py         # 建 kiro-account-mapping 与 kiro-account
 cd backend && cp .env.example .env
 ```
 - [ ] `AWS_REGION`（Kiro profile 所在 Region）/ `IDENTITY_STORE_ID` / `SSO_INSTANCE_ARN` / `KIRO_SIGN_IN_URL` / `KIRO_GROUP_NAME`（默认组）
+- [ ] 可选 `ALLOWED_GROUPS`（默认空 = 不限制）：员工可申请的 IdC 组显示名，逗号分隔、区分大小写，如 `kiro-pool-test,Team-Backend`。配置后申请表下拉只列这些组，提交和审批执行时都会校验；IdC 里的其他组（如管理员组）员工就选不到了。管理员「新建分组」、手工绑定、存量导入不受影响，但新建的组要加进来才能被申请。启用白名单时 `KIRO_GROUP_NAME` 也要在里面，否则不选组的申请会被拦下
 - [ ] `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_REDIRECT_URI`（与 2.3 一致）
 - [ ] `ADMIN_OPEN_IDS`（先填自己，登录后从 `/api/auth/me` 取）
 - [ ] `JWT_SECRET`（随机 32+ 字符）/ `FRONTEND_URL`（前端 build 进 static 时与平台地址同源）
@@ -224,6 +225,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000   # 只监听本机
 - [ ] 飞书卡片点「✅ 通过」：**马上**弹出「已受理，正在处理…」；几秒后卡片变「✅ 已通过」，并收到结果通知
 - [ ] 验证：IDC 出现新用户并在组里；「账号总览」里该账号「已占座」、本月上限 100（个人上限）；测试邮箱收到密码设置邮件
 - [ ] 验证：再点「申请账号」按钮是灰的（每人一个账号）
+- [ ] 可选（配了 `ALLOWED_GROUPS`）：申请表下拉只有白名单里的组；用接口提交白名单外的组返回 400；飞书审批卡片、后台申请列表、通过确认框里组名加粗单独一行，不在白名单的标红
 
 ### 4.4 用量上限
 - [ ] 员工端「申请调整上限」→ 飞书通过 → 生效上限变为新值
@@ -260,3 +262,5 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000   # 只监听本机
 | 开通失败「无法解析凭证」 | 载体没绑 IAM Role，或本地凭证过期 |
 | 邮箱已占用 | 该 email 已被某账号用（IDC 邮箱唯一），换邮箱 |
 | 实况显示「（快照）」 | 拉取积分池实况失败（网络 / 权限），界面回退到映射表快照 |
+| 申请表下拉里没有某个组 / 提交报「不在可申请的分组范围内」 | 配了 `ALLOWED_GROUPS`，这个组不在里面。把组显示名加进去（区分大小写），更新 SSM 参数后重启服务 |
+| 开通失败「不在白名单 ALLOWED_GROUPS 里」 | 提交后白名单被改过，或申请绕过了提交校验。执行前就拦下，没有建 IDC 用户；拒绝该申请，或把组加进白名单后让申请人重新申请 |

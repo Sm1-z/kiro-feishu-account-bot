@@ -9,7 +9,7 @@ import {
   Checkbox, Progress, Descriptions,
 } from 'antd'
 import {
-  adminRequests, approve, reject, retryRequest, getAccounts, getGroups, createGroup, getUnlinked, getFeishuUsers,
+  adminRequests, approve, reject, retryRequest, getAccounts, getAdminGroups, createGroup, getUnlinked, getFeishuUsers,
   linkUnlinked, deactivateAccounts, reactivateAccounts, retrySeats, getUsageHistory, getPool, setLimit,
   isAccountActive, LIMIT_SCOPE_LABEL,
   ReqItem, AccountRow, UnlinkedAccount, FeishuUser, BatchResult, UsageHistory, PoolInfo,
@@ -65,13 +65,21 @@ const usedCell = (r: AccountRow) => {
 const reqDetail = (r: ReqItem) => {
   const p = r.payload || {}
   switch (r.type) {
-    case 'apply': return `${p.username} · ${p.email} · ${p.group || '默认组'} · 上限 ${p.usage_limit ? `${p.usage_limit} credits/月` : '默认'}${p.reason ? ` · 理由：${p.reason}` : ''}`
+    case 'apply': return `${p.username} · ${p.email} · 上限 ${p.usage_limit ? `${p.usage_limit} credits/月` : '默认'}${p.reason ? ` · 理由：${p.reason}` : ''}`
     case 'limit_change': return `${p.username}：${p.current_limit ?? '默认'} → ${p.requested_limit} credits/月${p.reason ? ` · 理由：${p.reason}` : ''}`
     case 'limit_set': return `${p.scope === 'POOL' ? 'profile 默认上限' : p.username}：${p.from} → ${p.to}`
     case 'retry': return `${TYPE_LABEL[p.target_type] || p.target_type} · ${p.username || ''} · 申请人 ${p.applicant || ''} · 原状态 ${p.from_status} · 申请 ${String(p.target_request_id || '').slice(0, 8)}`
     default: return p.username || JSON.stringify(p)
   }
 }
+
+// 开通申请的分组：单独一行加粗；启用了 ALLOWED_GROUPS 且组不在里面时标红
+const GroupLine = ({ r }: { r: ReqItem }) => (
+  <div style={{ fontWeight: 600, fontSize: 13 }} data-testid="req-group">
+    分组：{r.payload?.group || '默认组'}
+    {r.group_allowed === false && <Tag color="red" style={{ marginLeft: 6 }}>不在白名单</Tag>}
+  </div>
+)
 
 const downloadCsv = (filename: string, header: string[], rows: (string | number | null | undefined)[][]) => {
   const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
@@ -165,14 +173,26 @@ function RequestsPanel() {
     catch (e: any) { message.error(e.response?.data?.detail || '重试失败') }
   }
   const approveTitle = (r: ReqItem) =>
-    r.type === 'apply' ? '确认通过？将建账号并加入积分池（后付池每人 $20/月，首月按天折算）'
-      : r.type === 'limit_change' ? `确认把 ${r.payload?.username} 的上限调到 ${r.payload?.requested_limit} credits/月？即时生效`
+    r.type === 'apply' ? (
+      <div style={{ maxWidth: 360 }}>
+        <div>确认通过？将建账号并加入积分池（后付池每人 $20/月，首月按天折算）</div>
+        <GroupLine r={r} />
+        {r.group_allowed === false && (
+          <Typography.Text type="danger" style={{ fontSize: 12 }}>该组不在 ALLOWED_GROUPS 里，通过后会执行失败（不会建用户）</Typography.Text>
+        )}
+      </div>
+    ) : r.type === 'limit_change' ? `确认把 ${r.payload?.username} 的上限调到 ${r.payload?.requested_limit} credits/月？即时生效`
         : '确认通过？'
 
   const cols = [
     { title: '申请人', dataIndex: 'user_name', width: 90 },
     { title: '类型', dataIndex: 'type', width: 110, render: (t: string) => TYPE_LABEL[t] || t },
-    { title: '详情', render: (_: any, r: ReqItem) => <span style={{ fontSize: 12 }}>{reqDetail(r)}</span> },
+    { title: '详情', render: (_: any, r: ReqItem) => (
+      <>
+        {r.type === 'apply' && <GroupLine r={r} />}
+        <span style={{ fontSize: 12 }}>{reqDetail(r)}</span>
+      </>
+    ) },
     { title: '状态', dataIndex: 'status', width: 90, render: (s: string) => <Tag color={STATUS_COLOR[s]}>{s}</Tag> },
     { title: '结果', render: (_: any, r: ReqItem) => {
       const res = r.result || {}
@@ -769,14 +789,15 @@ function PoolPanel({ info, loading, reload }: { info: PoolInfo | null; loading: 
 }
 
 function GroupsPanel() {
-  const [groups, setGroups] = useState<string[]>([])
+  const [groups, setGroups] = useState<{ name: string; allowed: boolean }[]>([])
+  const [allowlist, setAllowlist] = useState<string[]>([])
   const [loading, setLoading] = useState(false)
   const [newName, setNewName] = useState('')
   const [creating, setCreating] = useState(false)
 
   const load = async () => {
     setLoading(true)
-    try { setGroups(await getGroups()) }
+    try { const g = await getAdminGroups(); setGroups(g.groups); setAllowlist(g.allowed_groups) }
     catch { message.error('加载失败') } finally { setLoading(false) }
   }
   useEffect(() => { load() }, [])
@@ -786,8 +807,9 @@ function GroupsPanel() {
     if (!name) return
     setCreating(true)
     try {
-      await createGroup(name)
-      message.success(`分组 ${name} 已创建`)
+      const res = await createGroup(name)
+      if (res.allowed) message.success(`分组 ${name} 已创建`)
+      else message.warning(`分组 ${name} 已创建；它不在 ALLOWED_GROUPS 里，加进去并重启服务后才能被申请`, 6)
       setNewName('')
       load()
     } catch (e: any) {
@@ -801,13 +823,23 @@ function GroupsPanel() {
         分组即 IAM Identity Center 的 Group（申请表单的分组下拉从这里拉取）。新建后用户申请账号时即可选择；开通时账号会加入该组。
         平台按「个人」把账号加入积分池；如果在 Kiro 控制台把整个组加入了积分池，组内成员会自动获得访问。
       </Typography.Paragraph>
+      {allowlist.length > 0 && (
+        <Alert type="warning" showIcon style={{ marginBottom: 12 }} data-testid="allowlist-hint"
+          message={`已启用分组白名单 ALLOWED_GROUPS：员工只能申请 ${allowlist.join('、')}`}
+          description="新建分组不受白名单限制，但新组需要加进 ALLOWED_GROUPS（并重启服务）才能被申请。" />
+      )}
       <Space style={{ marginBottom: 16 }}>
         <Input placeholder="新分组名，如 Team-Backend" value={newName} onChange={(e) => setNewName(e.target.value)}
           onPressEnter={doCreate} style={{ width: 280 }} />
         <Button type="primary" loading={creating} disabled={!newName.trim()} onClick={doCreate}>新建分组</Button>
       </Space>
-      <Table rowKey={(g) => g} dataSource={groups} columns={[{ title: '分组名', render: (g: string) => g }]}
-        loading={loading} size="small" pagination={{ pageSize: 15 }} />
+      <Table rowKey="name" dataSource={groups} loading={loading} size="small" pagination={{ pageSize: 15 }}
+        columns={[
+          { title: '分组名', dataIndex: 'name' },
+          { title: '能否申请', dataIndex: 'allowed', render: (ok: boolean) => allowlist.length === 0
+            ? <span style={{ color: '#888' }}>可申请（未启用白名单）</span>
+            : ok ? <Tag color="green">在白名单</Tag> : <Tag color="red">不在白名单</Tag> },
+        ]} />
     </Card>
   )
 }

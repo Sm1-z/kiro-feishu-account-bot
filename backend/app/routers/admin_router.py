@@ -32,7 +32,11 @@ def _run_execution(request_id: str, reviewer_name: str, resume: bool = False):
 
 @router.get("/requests")
 def list_requests(status: str | None = None, _: CurrentUser = Depends(require_admin)):
-    return [r.__dict__ for r in RequestStore().list_by_status(status)]
+    """group_allowed：开通申请的组是否在 ALLOWED_GROUPS 里；白名单为空或不是开通申请时为 None。"""
+    return [{**r.__dict__,
+             "group_allowed": settings.group_allowlist_flag((r.payload or {}).get("group", ""))
+             if r.type == "apply" else None}
+            for r in RequestStore().list_by_status(status)]
 
 
 @router.post("/requests/{request_id}/approve")
@@ -351,9 +355,28 @@ def retry_seats(body: ReactivateIn, admin: CurrentUser = Depends(require_admin))
             "failed": sum(1 for r in results if not r["success"])}
 
 
+@router.get("/groups")
+def list_groups(_: CurrentUser = Depends(require_admin)):
+    """分组管理：IDC 全部组（不受白名单过滤）+ 每个组能否被申请。
+
+    allowed_groups 为空 = 没有启用白名单，所有组都能申请。
+    """
+    from app.routers.request_router import list_idc_groups
+
+    try:
+        names = list_idc_groups()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"拉取分组失败: {exc}")
+    return {"allowed_groups": sorted(settings.allowed_group_set()),
+            "groups": [{"name": n, "allowed": settings.group_allowed(n)} for n in names]}
+
+
 @router.post("/groups")
 def create_group(body: GroupIn, _: CurrentUser = Depends(require_admin)):
-    """新建分组 = 在 IAM Identity Center 建 Group（申请表单的分组下拉即 IDC 组）。"""
+    """新建分组 = 在 IAM Identity Center 建 Group（申请表单的分组下拉即 IDC 组）。
+
+    不受 ALLOWED_GROUPS 限制；启用了白名单时，新组要加进 ALLOWED_GROUPS 才能被申请（返回 allowed=False）。
+    """
     from botocore.exceptions import ClientError
 
     from app.aws import get_identity_store_id, get_session
@@ -368,7 +391,7 @@ def create_group(body: GroupIn, _: CurrentUser = Depends(require_admin)):
         if exc.response["Error"]["Code"] == "ConflictException":
             raise HTTPException(400, f"分组 '{name}' 已存在")
         raise HTTPException(500, f"创建分组失败: {exc.response['Error']['Message']}")
-    return {"group_id": resp["GroupId"], "group_name": name}
+    return {"group_id": resp["GroupId"], "group_name": name, "allowed": settings.group_allowed(name)}
 
 
 def _known_feishu_users() -> list[dict]:

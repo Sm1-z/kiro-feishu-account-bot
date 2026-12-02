@@ -54,6 +54,26 @@ def _startup():
             logger.exception("启动飞书 WS 失败（不影响 HTTP 服务）")
     else:
         logger.info("未配置飞书凭证，跳过 WS 长连接启动")
+    if settings.recover_approved_within_hours > 0:
+        import threading
+        threading.Thread(target=_recover_stuck_requests, daemon=True).start()
+
+
+def _recover_stuck_requests():
+    """恢复执行中途重启留下的 approved 申请。启动时扫一次；STALE 秒后再扫一次，
+    覆盖重启前刚点通过、启动时还没到「卡住」判定时间的申请。"""
+    import time
+
+    from app.approval import STALE_APPROVED_SECONDS, ApprovalService
+
+    for delay in (0, STALE_APPROVED_SECONDS + 5):
+        time.sleep(delay)
+        try:
+            ids = ApprovalService().recover_stuck()
+            if ids:
+                logger.info("自动恢复了 %d 条卡住的申请: %s", len(ids), ", ".join(ids))
+        except Exception:  # noqa: BLE001 - 恢复失败不影响服务，管理员仍可手动重试
+            logger.exception("自动恢复卡住的申请失败")
 
 
 # 托管前端构建产物（可选）。

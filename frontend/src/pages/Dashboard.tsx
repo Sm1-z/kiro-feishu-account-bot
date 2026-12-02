@@ -72,12 +72,15 @@ export default function Dashboard() {
 
   // 每人一个账号：已有账号（含已停用）就不能再申请；停用的找管理员恢复
   const hasAccount = !!me && me.accounts.length > 0
+  // 开关打开时申请邮箱锁定为飞书登录邮箱（后端同样校验）
+  const emailLocked = !!me?.require_feishu_email_match && !!me?.feishu_email
   const pendingApply = reqs.some((r) => r.type === 'apply' && (r.status === 'pending' || r.status === 'approved'))
 
   const submitApply = async () => {
     const v = await form.validateFields()
     try {
-      await applyAccount({ ...v, usage_limit: v.usage_limit ?? null })
+      await applyAccount({ ...v, usage_limit: v.usage_limit ?? null,
+        ...(emailLocked ? { email: me!.feishu_email } : {}) })
       message.success('申请已提交，等待管理员审批')
       setApplyOpen(false); form.resetFields(); load()
     } catch (e: any) { message.error(e.response?.data?.detail || '提交失败') }
@@ -145,7 +148,8 @@ export default function Dashboard() {
               <Tooltip title={hasAccount ? '每人一个 Kiro 账号；账号被停用请联系管理员恢复'
                 : pendingApply ? '你的开通申请正在审批中' : ''}>
                 <Button type="primary" disabled={hasAccount || pendingApply} onClick={() => {
-                  form.setFieldsValue({ username: me?.suggested_username })
+                  form.setFieldsValue({ username: me?.suggested_username,
+                    ...(emailLocked ? { email: me?.feishu_email } : {}) })
                   setApplyOpen(true)
                 }}>
                   申请账号
@@ -173,8 +177,14 @@ export default function Dashboard() {
           <Form.Item name="username" label="用户名" rules={[{ required: true }]}>
             <Input placeholder="系统推荐下一个可用用户名" />
           </Form.Item>
-          <Form.Item name="email" label="邮箱" rules={[{ required: true, type: 'email' }]}>
-            <Input placeholder="用于接收密码设置邮件" />
+          {me?.require_feishu_email_match && !me.feishu_email && (
+            <Typography.Paragraph type="danger" style={{ fontSize: 12 }}>
+              没有从飞书拿到你的邮箱，暂时无法申请。请联系管理员在飞书开放平台给应用开通「获取用户邮箱信息」权限后重新登录。
+            </Typography.Paragraph>
+          )}
+          <Form.Item name="email" label="邮箱" rules={[{ required: true, type: 'email' }]}
+            extra={emailLocked ? '必须使用你的飞书邮箱' : undefined}>
+            <Input placeholder="用于接收密码设置邮件" disabled={emailLocked} />
           </Form.Item>
           <Space>
             <Form.Item name="given_name" label="Given Name"><Input placeholder="名" /></Form.Item>

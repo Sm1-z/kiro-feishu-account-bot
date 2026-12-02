@@ -54,6 +54,16 @@ class Settings(BaseSettings):
     feishu_redirect_uri: str = Field(default="")
     admin_open_ids: str = Field(default="")  # 逗号分隔
 
+    # 申请邮箱必须等于飞书登录邮箱（不区分大小写）。开启前要在飞书开放平台给应用开通
+    # 「获取用户邮箱信息」contact:user.email:readonly（返回 email）或「获取用户受雇信息」
+    # contact:user.employee:readonly（返回 enterprise_email），否则登录拿不到邮箱、无法申请
+    require_feishu_email_match: bool = Field(default=False)
+
+    # ---- 开通可靠性 ----
+    # 服务启动时自动恢复「已通过但没执行完」的申请（执行中途进程重启留下的），
+    # 只恢复最近 N 小时内通过的；0 = 不自动恢复（管理员仍可在后台点「重试」）
+    recover_approved_within_hours: int = Field(default=24, ge=0)
+
     # ---- Web ----
     jwt_secret: str = Field(default="")
     frontend_url: str = Field(default="http://localhost:5173")

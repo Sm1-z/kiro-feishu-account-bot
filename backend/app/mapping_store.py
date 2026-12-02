@@ -167,16 +167,20 @@ class MappingStore:
         return usernames
 
     def find_by_email(self, email: str) -> AccountMapping | None:
-        """按 email 查映射（迁移期 email 精确匹配 / 申请邮箱去重用）。"""
+        """按 email 查映射（迁移期 email 匹配 / 申请邮箱去重用），不区分大小写。
+
+        邮箱按用户输入原样存，存量记录里可能有大写，所以两边都转小写再比。DynamoDB 过滤条件
+        不支持转小写，这里扫描后在内存里比较；原来的 FilterExpression 也是全表扫描，读取量不变。
+        """
         if not email:
             return None
-        kwargs: dict = {
-            "FilterExpression": Key("kiro_email").eq(email),
-        }
+        target = email.lower()
+        kwargs: dict = {"ProjectionExpression": "kiro_user_id, kiro_email"}
         while True:
             resp = self._table.scan(**kwargs)
             for i in resp.get("Items", []):
-                return AccountMapping.from_item(i)
+                if (i.get("kiro_email") or "").lower() == target:
+                    return self.get(i["kiro_user_id"])
             if "LastEvaluatedKey" not in resp:
                 break
             kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]

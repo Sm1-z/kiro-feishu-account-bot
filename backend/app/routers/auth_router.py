@@ -43,7 +43,7 @@ def feishu_callback(request: Request, code: str, state: str = ""):
     info = feishu.oauth_exchange_user(code)
     if not info.get("open_id"):
         raise HTTPException(400, "OAuth 失败：未获取 open_id")
-    token = issue_token(info["open_id"], info["name"])
+    token = issue_token(info["open_id"], info["name"], info.get("email", ""))
     # token 放在 URL fragment（#）里：不会发给服务器，也不会出现在访问日志和 Referer 中
     resp = RedirectResponse(f"{settings.frontend_url}/auth/callback#token={token}")
     resp.delete_cookie(_STATE_COOKIE, path="/api/auth/feishu")
@@ -94,6 +94,9 @@ def me(user: CurrentUser = Depends(current_user)):
         "open_id": user.open_id,
         "name": user.name,
         "is_admin": user.is_admin,
+        # REQUIRE_FEISHU_EMAIL_MATCH 开启时，前端用 feishu_email 预填并锁定申请表的邮箱
+        "require_feishu_email_match": settings.require_feishu_email_match,
+        "feishu_email": user.email,
         "accounts": out,
         "suggested_username": suggest_new_username(user.name, taken),
     }

@@ -48,8 +48,12 @@ def client(monkeypatch):
         from fastapi.testclient import TestClient
         from app.main import app
         # 推审批卡片 mock 掉（不连飞书）；卡片上的积分池现状也 mock 掉（不连 Kiro）
+        # IDC 查询（分组存在、邮箱占用）默认 mock 成「组存在、邮箱没人用」，个别用例再覆盖
         with patch("app.routers.request_router.feishu.send_card", return_value="m_1"), \
-             patch("app.routers.request_router._pool_hint", return_value=""):
+             patch("app.routers.request_router._pool_hint", return_value=""), \
+             patch("app.routers.request_router._group_exists", return_value=True), \
+             patch("app.routers.request_router._idc_username_by_email", return_value=None), \
+             patch("app.approval.provisioner.group_exists", return_value=True):
             yield TestClient(app)
 
 
@@ -479,3 +483,148 @@ def test_oauth_login_sets_state_cookie(client):
     assert "kiro_oauth_state=" in cookie and "HttpOnly" in cookie and "samesite=lax" in cookie.lower()
     state = cookie.split("kiro_oauth_state=")[1].split(";")[0]
     assert r.headers["location"].endswith(f"state={state}")
+
+
+# ---- 开通可靠性 + 一人一号（PR 2）----
+
+def test_apply_rejects_group_missing_in_idc(client):
+    """#1：组在 IDC 中不存在，提交时 400。"""
+    with patch("app.routers.request_router._group_exists", return_value=False):
+        r = client.post("/api/requests/apply", headers=_auth(USER, "张三"), json={
+            "username": "zhangsan", "email": "li@x.com", "group": "no-such-group"})
+    assert r.status_code == 400 and "no-such-group" in r.json()["detail"]
+    assert "不存在" in r.json()["detail"]
+
+
+def test_apply_group_check_uses_default_group_when_empty(client, monkeypatch):
+    monkeypatch.setattr(settings, "kiro_group_name", "kiro-pool-test")
+    with patch("app.routers.request_router._group_exists", return_value=True) as ge:
+        r = client.post("/api/requests/apply", headers=_auth(USER, "张三"),
+                        json={"username": "zhangsan", "email": "li@x.com"})
+    assert r.status_code == 200
+    ge.assert_called_once_with("kiro-pool-test")
+
+
+def test_apply_duplicate_email_case_insensitive(client):
+    """#15：映射表里存量大写邮箱，大小写变体也被拦下。"""
+    from app.mapping_store import AccountMapping, MappingStore
+    MappingStore().put(AccountMapping(kiro_user_id="u0", feishu_open_id="ou_other",
+                                      kiro_username="shiyuanhao", kiro_email="yuanhaos@amazon.com"))
+    r = client.post("/api/requests/apply", headers=_auth(USER, "王五"), json={
+        "username": "wangwu", "email": "YuanhaoS@Amazon.com"})
+    assert r.status_code == 400 and "已被使用" in r.json()["detail"]
+
+
+def test_apply_blocked_when_email_exists_in_idc(client):
+    """#16：IDC 里已有这个邮箱的用户（不在映射表），提示存量导入。"""
+    with patch("app.routers.request_router._idc_username_by_email",
+               return_value="avamd@amazon.com") as q:
+        r = client.post("/api/requests/apply", headers=_auth(USER, "王五"), json={
+            "username": "wangwu", "email": "AVAMD@Amazon.com"})
+    assert r.status_code == 400
+    d = r.json()["detail"]
+    assert "IAM Identity Center 中已有账号（用户名 avamd@amazon.com）" in d and "存量导入" in d
+    # EmailStr 只把域名部分转小写（原有行为），本地部分保留原样
+    q.assert_called_once_with("AVAMD@amazon.com")
+
+
+def test_idc_checks_fail_open_on_lookup_error():
+    """IDC 查询本身失败时提交阶段放行（执行前还会再校验分组）。不用 client fixture，调原函数。"""
+    from app.routers import request_router as RR
+    with patch("app.provisioner.idc_username_by_email", side_effect=RuntimeError("boom")):
+        assert RR._idc_username_by_email("x@y.com") is None
+    with patch("app.provisioner.group_exists", side_effect=RuntimeError("boom")):
+        assert RR._group_exists("team-a") is True
+
+
+def _failed_apply_via_api(client):
+    r = client.post("/api/requests/apply", headers=_auth(USER, "张三"),
+                    json={"username": "zhangsan", "email": "li@x.com", "group": "team-a"})
+    rid = r.json()["request_id"]
+    with patch("app.approval.provisioner.provision",
+               return_value=MagicMock(success=False, user_id="", error="加入组失败", error_step="add_to_group")), \
+         patch("app.approval.feishu.update_card"), patch("app.approval.feishu.send_card"):
+        client.post(f"/api/admin/requests/{rid}/approve", headers=_auth(ADMIN, "Admin"))
+        _wait_status(client, "failed")
+    return rid
+
+
+def test_retry_endpoint_reexecutes_failed_apply(client):
+    """#2：失败的开通点重试 → 条件抢占 → 后台以 resume 执行 → executed；有审计；重复点 409。"""
+    rid = _failed_apply_via_api(client)
+    assert client.post(f"/api/admin/requests/{rid}/retry",
+                       headers=_auth(USER, "张三")).status_code == 403
+    fake = MagicMock(success=True, user_id="u-retry", warning="", steps_succeeded=["user_exists"])
+    with patch("app.approval.provisioner.provision", return_value=fake) as prov, \
+         patch("app.approval.feishu.update_card"), patch("app.approval.feishu.send_card"):
+        r = client.post(f"/api/admin/requests/{rid}/retry", headers=_auth(ADMIN, "Admin"))
+        assert r.status_code == 200, r.text
+        again = client.post(f"/api/admin/requests/{rid}/retry", headers=_auth(ADMIN, "Admin"))
+        for _ in range(50):
+            req = next(q for q in client.get("/api/admin/requests", headers=_auth(ADMIN, "Admin")).json()
+                       if q["request_id"] == rid)
+            if req["status"] == "executed":
+                break
+            time.sleep(0.05)
+    assert again.status_code == 409
+    assert req["status"] == "executed"
+    assert prov.call_args.kwargs["adopt_existing"] is True
+    reqs = client.get("/api/admin/requests", headers=_auth(ADMIN, "Admin")).json()
+    audit = [q for q in reqs if q["type"] == "retry"]
+    assert len(audit) == 1 and audit[0]["payload"]["target_request_id"] == rid
+
+
+def test_retry_endpoint_refuses_pending(client):
+    r = client.post("/api/requests/apply", headers=_auth(USER, "张三"),
+                    json={"username": "zhangsan", "email": "li@x.com"})
+    rid = r.json()["request_id"]
+    assert client.post(f"/api/admin/requests/{rid}/retry",
+                       headers=_auth(ADMIN, "Admin")).status_code == 409
+    assert client.post("/api/admin/requests/nope/retry",
+                       headers=_auth(ADMIN, "Admin")).status_code == 404
+
+
+# ---- #17 申请邮箱必须等于飞书邮箱 ----
+
+def _auth_email(open_id, name, email):
+    from app.auth import issue_token
+    return {"Authorization": f"Bearer {issue_token(open_id, name, email)}"}
+
+
+def test_feishu_email_match_off_by_default(client):
+    assert settings.require_feishu_email_match is False
+    me = client.get("/api/auth/me", headers=_auth_email(USER, "张三", "zs@corp.com")).json()
+    assert me["require_feishu_email_match"] is False and me["feishu_email"] == "zs@corp.com"
+    # 关闭时申请邮箱可以和飞书邮箱不同（行为与之前一致）
+    r = client.post("/api/requests/apply", headers=_auth_email(USER, "张三", "zs@corp.com"),
+                    json={"username": "zhangsan", "email": "other@x.com"})
+    assert r.status_code == 200
+
+
+def test_feishu_email_match_on(client, monkeypatch):
+    monkeypatch.setattr(settings, "require_feishu_email_match", True)
+    me = client.get("/api/auth/me", headers=_auth_email(USER, "张三", "ZS@corp.com")).json()
+    assert me["require_feishu_email_match"] is True and me["feishu_email"] == "ZS@corp.com"
+    # 不一致：拒绝
+    r = client.post("/api/requests/apply", headers=_auth_email(USER, "张三", "ZS@corp.com"),
+                    json={"username": "zhangsan", "email": "other@x.com"})
+    assert r.status_code == 400 and "飞书邮箱" in r.json()["detail"]
+    # 拿不到飞书邮箱（旧 token / 没开权限）：拒绝并提示开权限
+    r = client.post("/api/requests/apply", headers=_auth(USER, "张三"),
+                    json={"username": "zhangsan", "email": "zs@corp.com"})
+    assert r.status_code == 400 and "contact:user.email:readonly" in r.json()["detail"]
+    # 一致（不区分大小写）：通过
+    r = client.post("/api/requests/apply", headers=_auth_email(USER, "张三", "ZS@corp.com"),
+                    json={"username": "zhangsan", "email": "zs@CORP.com"})
+    assert r.status_code == 200, r.text
+
+
+def test_oauth_callback_puts_feishu_email_in_token(client):
+    import jwt as _jwt
+    client.cookies.set("kiro_oauth_state", "s1", path="/api/auth/feishu")
+    with patch("app.routers.auth_router.feishu.oauth_exchange_user",
+               return_value={"open_id": USER, "name": "张三", "email": "zs@corp.com"}):
+        ok = client.get("/api/auth/feishu/callback?code=c1&state=s1", follow_redirects=False)
+    token = ok.headers["location"].split("#token=")[1]
+    claims = _jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    assert claims["email"] == "zs@corp.com"

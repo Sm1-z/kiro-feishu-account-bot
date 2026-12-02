@@ -135,3 +135,15 @@ def test_cancel_status(store):
     store.update_fields("u1", status="cancelled")
     assert store.count_active("ou_x") == 0
     assert store.has_primary("ou_x") is False
+
+
+def test_find_by_email_case_insensitive_with_legacy_uppercase(store):
+    """#15：存量记录里的大写邮箱也能查到；新写入的邮箱保留原样。"""
+    store.put(AccountMapping(kiro_user_id="u-up", feishu_open_id="ou_a",
+                             kiro_username="a", kiro_email="YuanhaoS@Amazon.com"))
+    hit = store.find_by_email("yuanhaos@amazon.com")
+    assert hit is not None and hit.kiro_user_id == "u-up"
+    assert hit.kiro_email == "YuanhaoS@Amazon.com"  # 不改存量数据
+    assert store.find_by_email("YUANHAOS@AMAZON.COM").kiro_user_id == "u-up"
+    assert store.find_by_email("other@amazon.com") is None
+    assert store.find_by_email("") is None

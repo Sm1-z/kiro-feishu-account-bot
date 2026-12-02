@@ -3,7 +3,8 @@
 
 """申请路由（普通用户）：开通（加入积分池，每人一个账号）/ 调整用量上限 + 我的申请。
 
-提交时做前置校验（设计 PRD §3.4）：配额、用户名占用、邮箱唯一。
+提交时做前置校验（设计 PRD §3.4）：配额、用户名占用、邮箱唯一（映射表 + IDC，不区分大小写）、
+分组在 IDC 中存在；可选：申请邮箱必须等于飞书登录邮箱（REQUIRE_FEISHU_EMAIL_MATCH）。
 提交后推飞书审批卡片给所有管理员，记录 message_id 供审批后更新卡片。
 """
 from __future__ import annotations
@@ -44,6 +45,26 @@ def _username_exists_in_idc(username: str) -> bool:
     except Exception:
         logger.exception("IDC 用户名占用检查失败，放行由执行步兜底")
         return False
+
+
+def _idc_username_by_email(email: str) -> str | None:
+    """IDC 里已用这个邮箱的用户名（不区分大小写）。查询失败保守放行，只记日志。"""
+    from app import provisioner
+    try:
+        return provisioner.idc_username_by_email(email)
+    except Exception:
+        logger.exception("IDC 邮箱占用检查失败，放行")
+        return None
+
+
+def _group_exists(group: str) -> bool:
+    """分组是否在 IDC 中存在。查询失败保守放行（审批执行时会在建用户前再校验一次）。"""
+    from app import provisioner
+    try:
+        return provisioner.group_exists(group)
+    except Exception:
+        logger.exception("IDC 分组检查失败，放行由执行步兜底")
+        return True
 
 
 def _pool_hint(req_type: str) -> str:
@@ -97,13 +118,29 @@ def apply(body: ApplyIn, user: CurrentUser = Depends(current_user)):
     # 用户名占用：先查映射表（平台开的账号），再实查 IDC——IDC 里可能有
     # 非平台创建的存量用户（如 SRE 手工建的），只查映射表拦不住，
     # 会到审批执行时才撞 Conflict，用户只看到 failed 不知道原因。
+    # 申请邮箱必须是本人的飞书邮箱（可选开关）：防止拿别人的邮箱申请，绕过「每人一个账号」
+    if settings.require_feishu_email_match:
+        if not user.email:
+            raise HTTPException(400, "没有从飞书拿到你的邮箱，无法申请。请联系管理员在飞书开放平台给应用开通"
+                                     "「获取用户邮箱信息」权限（contact:user.email:readonly）后重新登录")
+        if body.email.lower() != user.email.lower():
+            raise HTTPException(400, f"申请邮箱必须是你的飞书邮箱（{user.email}）")
+
     if body.username in store.all_usernames():
         raise HTTPException(400, f"用户名 '{body.username}' 已被占用")
     if _username_exists_in_idc(body.username):
         raise HTTPException(400, f"用户名 '{body.username}' 在 IDC 中已存在，请更换用户名")
-    # 邮箱唯一（IDC 约束本地拦截）
+    # 邮箱唯一：映射表（不区分大小写，存量记录可能有大写）+ IDC（非平台创建的存量用户不在映射表里）
     if store.find_by_email(body.email):
         raise HTTPException(400, f"邮箱 '{body.email}' 已被使用")
+    idc_user = _idc_username_by_email(body.email)
+    if idc_user:
+        raise HTTPException(400, f"你在 IAM Identity Center 中已有账号（用户名 {idc_user}），每人只能有一个账号，"
+                                 "请联系管理员做存量导入")
+    # 分组必须是 IDC 里已有的组：否则审批执行到加组才失败，留下没加组的孤儿用户
+    group = body.group or settings.kiro_group_name
+    if not _group_exists(group):
+        raise HTTPException(400, f"分组 '{group}' 在 IAM Identity Center 中不存在，请从下拉列表选择现有分组")
 
     req = reqs.create(Request(
         user_open_id=user.open_id, user_name=user.name, type=APPLY,

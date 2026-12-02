@@ -9,7 +9,7 @@ import {
   Checkbox, Progress, Descriptions,
 } from 'antd'
 import {
-  adminRequests, approve, reject, getAccounts, getGroups, createGroup, getUnlinked, getFeishuUsers,
+  adminRequests, approve, reject, retryRequest, getAccounts, getGroups, createGroup, getUnlinked, getFeishuUsers,
   linkUnlinked, deactivateAccounts, reactivateAccounts, retrySeats, getUsageHistory, getPool, setLimit,
   isAccountActive, LIMIT_SCOPE_LABEL,
   ReqItem, AccountRow, UnlinkedAccount, FeishuUser, BatchResult, UsageHistory, PoolInfo,
@@ -22,7 +22,13 @@ const { Title } = Typography
 const TYPE_LABEL: Record<string, string> = {
   apply: '开通', limit_change: '调整上限', limit_set: '设置上限',
   deactivate: '停用（移出池）', recycle: '回收', reactivate: '恢复', seat_retry: '重新分配席位',
+  retry: '重试执行',
 }
+// 与后端 STALE_APPROVED_SECONDS 一致：approved 超过这么久没执行完，视为卡住，可点重试
+const STALE_APPROVED_SECONDS = 120
+const isRetryable = (r: ReqItem) => (r.type === 'apply' || r.type === 'limit_change') && (
+  r.status === 'failed' || (r.status === 'approved' &&
+    Date.now() / 1000 - (r.exec_started_at || r.reviewed_at || r.created_at) > STALE_APPROVED_SECONDS))
 const STATUS_COLOR: Record<string, string> = {
   pending: 'orange', approved: 'blue', executed: 'green', failed: 'red', rejected: 'default',
 }
@@ -62,6 +68,7 @@ const reqDetail = (r: ReqItem) => {
     case 'apply': return `${p.username} · ${p.email} · ${p.group || '默认组'} · 上限 ${p.usage_limit ? `${p.usage_limit} credits/月` : '默认'}${p.reason ? ` · 理由：${p.reason}` : ''}`
     case 'limit_change': return `${p.username}：${p.current_limit ?? '默认'} → ${p.requested_limit} credits/月${p.reason ? ` · 理由：${p.reason}` : ''}`
     case 'limit_set': return `${p.scope === 'POOL' ? 'profile 默认上限' : p.username}：${p.from} → ${p.to}`
+    case 'retry': return `${TYPE_LABEL[p.target_type] || p.target_type} · ${p.username || ''} · 申请人 ${p.applicant || ''} · 原状态 ${p.from_status} · 申请 ${String(p.target_request_id || '').slice(0, 8)}`
     default: return p.username || JSON.stringify(p)
   }
 }
@@ -153,6 +160,10 @@ function RequestsPanel() {
     try { await reject(id); message.success('已拒绝'); load() }
     catch (e: any) { message.error(e.response?.data?.detail || '失败') }
   }
+  const doRetry = async (id: string) => {
+    try { await retryRequest(id); message.success('已受理，正在重新执行'); setTimeout(load, 3000) }
+    catch (e: any) { message.error(e.response?.data?.detail || '重试失败') }
+  }
   const approveTitle = (r: ReqItem) =>
     r.type === 'apply' ? '确认通过？将建账号并加入积分池（后付池每人 $20/月，首月按天折算）'
       : r.type === 'limit_change' ? `确认把 ${r.payload?.username} 的上限调到 ${r.payload?.requested_limit} credits/月？即时生效`
@@ -180,6 +191,13 @@ function RequestsPanel() {
             <Button danger size="small">拒绝</Button>
           </Popconfirm>
         </Space>
+      ) : isRetryable(r) ? (
+        <Popconfirm title={r.status === 'failed'
+          ? '重新执行这条申请？已完成的步骤会跳过；IDC 里已有同名用户时只有邮箱一致才会接着开通'
+          : '这条申请已通过但一直没有执行完（可能是执行中途服务重启），重新执行？'}
+          onConfirm={() => doRetry(r.request_id)}>
+          <Button size="small">重试</Button>
+        </Popconfirm>
       ) : <span style={{ color: '#aaa' }}>已处理</span> },
   ]
 
@@ -189,7 +207,8 @@ function RequestsPanel() {
       extra={
         <Space>
           <Segmented value={filter} onChange={(v) => setFilter(v as string)}
-            options={[{ label: '待审批', value: 'pending' }, { label: '全部（含操作审计）', value: 'all' }]} />
+            options={[{ label: '待审批', value: 'pending' }, { label: '失败', value: 'failed' },
+                      { label: '全部（含操作审计）', value: 'all' }]} />
           <Button onClick={load}>刷新</Button>
         </Space>
       }
@@ -218,8 +237,10 @@ function DeactivateModal({ open, targets, summary, onClose, onDone }: {
   const [kw, setKw] = useState('')
   const [typed, setTyped] = useState('')
 
+  // 名单里全是不在积分池里的账号（已停用、开通中途失败留下的）：停用没有意义，只能回收
+  const recycleOnly = targets.length > 0 && !targets.some(isAccountActive)
   useEffect(() => {
-    if (open) { setRows(targets); setRecycle(false); setResults(null); setKw(''); setTyped('') }
+    if (open) { setRows(targets); setRecycle(recycleOnly); setResults(null); setKw(''); setTyped('') }
   }, [open, targets])
 
   const n = rows.length
@@ -335,9 +356,14 @@ function DeactivateModal({ open, targets, summary, onClose, onDone }: {
               pagination={{ pageSize: 10, size: 'small', showTotal: (t) => `共 ${t} 行` }}
               locale={{ emptyText: n ? '无匹配' : '名单为空' }} />
           </div>
-          <Alert type="warning" showIcon message="停用 = 立即移出积分池"
-            description="每人只有一个账号，停用后这个人马上无法使用 Kiro；已用的 credits 不退，本账期席位费照收，下个账期起不再计费。预付池空出的席位留给其他人用，要少付席位费需在 Kiro 控制台删除空闲席位。若用户还通过某个已加入积分池的组获得访问，需同时把他移出该组。" />
-          <Checkbox checked={recycle} onChange={(e) => setRecycle(e.target.checked)}>
+          {recycleOnly ? (
+            <Alert type="info" showIcon message="这些账号已不在积分池中"
+              description="不占座、不计席位费，但 IDC 用户和飞书映射还在。回收会删除 IDC 用户并解除映射，此人之后可以重新申请。" />
+          ) : (
+            <Alert type="warning" showIcon message="停用 = 立即移出积分池"
+              description="每人只有一个账号，停用后这个人马上无法使用 Kiro；已用的 credits 不退，本账期席位费照收，下个账期起不再计费。预付池空出的席位留给其他人用，要少付席位费需在 Kiro 控制台删除空闲席位。若用户还通过某个已加入积分池的组获得访问，需同时把他移出该组。" />
+          )}
+          <Checkbox checked={recycle} disabled={recycleOnly} onChange={(e) => setRecycle(e.target.checked)}>
             同时删除 IDC 用户并解除飞书映射（回收账号，<b>不可恢复</b>；此人之后可以重新申请）
           </Checkbox>
           {recycle && (
@@ -516,10 +542,13 @@ function AccountsPanel({ prepaid }: { prepaid: boolean }) {
         {isAccountActive(r) ? (
           <Button size="small" danger onClick={() => openDeactivate([r])}>停用</Button>
         ) : (
-          <Popconfirm title={`把 ${r.kiro_username} 重新加入积分池？${prepaid ? '需要有空余席位' : '后付池会自动占座计费'}`}
-            onConfirm={() => doReactivate(r)}>
-            <Button size="small" type="primary" ghost>恢复</Button>
-          </Popconfirm>
+          <>
+            <Popconfirm title={`把 ${r.kiro_username} 重新加入积分池？${prepaid ? '需要有空余席位' : '后付池会自动占座计费'}`}
+              onConfirm={() => doReactivate(r)}>
+              <Button size="small" type="primary" ghost>恢复</Button>
+            </Popconfirm>
+            <Button size="small" danger onClick={() => openDeactivate([r])}>回收</Button>
+          </>
         )}
       </Space>
     ) },
@@ -587,7 +616,6 @@ function AccountsPanel({ prepaid }: { prepaid: boolean }) {
               selectedRowKeys: selectedKeys,
               onChange: (keys) => setSelectedKeys(keys as string[]),
               preserveSelectedRowKeys: true,
-              getCheckboxProps: (r: AccountRow) => ({ disabled: !isAccountActive(r) }),
             }} />
           {selectedKeys.length > 0 && (
             <Alert type="warning" showIcon
@@ -595,8 +623,10 @@ function AccountsPanel({ prepaid }: { prepaid: boolean }) {
                 <Space size={12}>
                   <span>已选 <b>{selectedKeys.length}</b> 个账号（{selectedKeys.length} 人）</span>
                   <Button size="small" type="primary" danger
-                    onClick={() => openDeactivate(selectedRows.filter(isAccountActive),
-                      `来自列表勾选：${selectedRows.length} 个账号${filterDesc ? `（筛选：${filterDesc}）` : ''}`)}>
+                    onClick={() => openDeactivate(selectedRows,
+                      `来自列表勾选：${selectedRows.length} 个账号${filterDesc ? `（筛选：${filterDesc}）` : ''}` +
+                      (selectedRows.some((r) => !isAccountActive(r)) && selectedRows.some(isAccountActive)
+                        ? '；其中有不在积分池的账号，停用对它们没有影响，要清理请勾选回收' : ''))}>
                     批量停用 / 回收
                   </Button>
                   <Button size="small" onClick={() => setSelectedKeys([])}>清空选择</Button>

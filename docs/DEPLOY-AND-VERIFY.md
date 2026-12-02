@@ -110,6 +110,10 @@ python infra/create_table.py         # 建 kiro-account-mapping 与 kiro-account
 ```json
 {"scopes":{"tenant":["im:message","im:message:send_as_bot"],"user":["contact:user.base:readonly"]}}
 ```
+- [ ] 可选：要打开 `REQUIRE_FEISHU_EMAIL_MATCH`（申请邮箱必须等于飞书邮箱，见 3.1），再加一项用户身份权限：
+  「获取用户邮箱信息」`contact:user.email:readonly`（登录返回 `email`），或「获取用户受雇信息」
+  `contact:user.employee:readonly`（返回企业邮箱 `enterprise_email`，需企业开通飞书邮箱）。
+  依据：飞书[获取用户信息](https://open.feishu.cn/document/server-docs/authentication-management/login-state-management/get)的字段权限要求，没开权限时这两个字段不返回。发布版本后用户要重新登录才会带上邮箱。
 
 ### 2.5 事件与回调（长连接，免公网）
 - [ ] **先启动后端**（阶段 3），确认日志出现 `connected to wss://`
@@ -135,6 +139,8 @@ cd backend && cp .env.example .env
 - [ ] `ADMIN_OPEN_IDS`（先填自己，登录后从 `/api/auth/me` 取）
 - [ ] `JWT_SECRET`（随机 32+ 字符）/ `FRONTEND_URL`（前端 build 进 static 时与平台地址同源）
 - [ ] 用量报表三项（见 1.4，可后补）
+- [ ] 可选 `REQUIRE_FEISHU_EMAIL_MATCH`（默认 `false`）：`true` 时申请邮箱必须等于飞书登录邮箱（不区分大小写），申请表的邮箱框自动填入并锁定；拿不到邮箱的用户无法申请。先按 2.4 开好邮箱权限再打开
+- [ ] 可选 `RECOVER_APPROVED_WITHIN_HOURS`（默认 `24`）：服务启动时自动重新执行「已通过但没执行完」的申请（执行中途重启留下的），只恢复最近 N 小时内通过的；`0` 关闭自动恢复，管理员仍可点「重试」
 - [ ] **不要**在 `.env` 里填 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
 
 ### 3.2 构建前端 + 启动
@@ -227,9 +233,17 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000   # 只监听本机
 - [ ] 「停用」→ 该账号变「不在池中」；「恢复」→ 回到「已占座」
 - [ ] 勾选「同时删除 IDC 用户并解除飞书映射」再停用 → IDC 用户消失、账号从列表移除
 - [ ] 「申请审批 → 全部」能看到每一步的审计记录
+- [ ] 不在积分池里的账号（已停用、开通中途失败后经存量导入绑定的）：行上有「回收」按钮，也能勾选后批量回收
 
-### 4.6 防重
+### 4.6 失败重试与中断恢复
+- [ ] 申请时选 IDC 里不存在的组 → 提交即返回 400（不会进入审批）
+- [ ] 「申请审批 → 失败」里失败的开通 / 调上限申请有「重试」按钮；重试时 IDC 已有同名用户，只有邮箱一致才接着开通，否则失败并写明原因
+- [ ] 点通过后马上 `systemctl restart kiro-bot`：申请卡在 approved，重启约 2 分钟后自动重新执行并变成 executed；没恢复的话 2 分钟后行上出现「重试」
+- [ ] 重试 / 自动恢复都会在「全部」里留一条「重试执行」审计记录
+
+### 4.7 防重
 - [ ] 同一条申请：飞书点通过的同时 Web 后台也点通过 → 只执行一次，另一端提示已处理
+- [ ] 一人一号：用已有用户的邮箱（含大小写变体）申请被拦下；IDC 里已有这个邮箱的用户（非平台创建）时提示「请联系管理员做存量导入」
 
 > 测试成本：后付池每个测试用户占座即计费，按天折算（月底几天约 $2–3 / 人）；移出不退当月费用，测完及时回收，避免下个账期整月计费。
 
@@ -241,7 +255,8 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000   # 只监听本机
 |------|------|
 | 卡片点了没反应 | 看日志 `app.feishu_ws`；确认回调订阅了新版 `card.action.trigger`、应用已发布、长连接在线 |
 | 「积分池」页报「无法读取积分池」 | Kiro profile 没开积分池，或运行角色缺 `q:*` / `user-subscriptions:*` 读权限 |
-| 开通失败「组不存在」 | 申请里选的组在 IDC 没有，先在「分组管理」建组 |
+| 开通失败「分组 xxx 在 IAM Identity Center 中不存在」 | 通过后、执行前组被删了；先在「分组管理」建组再点「重试」，或让申请人选现有分组重新申请（执行前就校验，不会留下孤儿用户） |
+| 申请卡在 approved | 执行中途服务重启。重启后约 2 分钟自动恢复（`RECOVER_APPROVED_WITHIN_HOURS` 窗口内）；超出窗口的在「申请审批」点「重试」 |
 | 开通失败「无法解析凭证」 | 载体没绑 IAM Role，或本地凭证过期 |
 | 邮箱已占用 | 该 email 已被某账号用（IDC 邮箱唯一），换邮箱 |
 | 实况显示「（快照）」 | 拉取积分池实况失败（网络 / 权限），界面回退到映射表快照 |

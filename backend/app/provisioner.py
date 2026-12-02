@@ -53,8 +53,14 @@ def _idc():
         get_identity_store_id(session)
 
 
-def _create_user(idc, id_store, username, given_name, family_name, email) -> tuple[str, bool]:
-    """创建 IDC 用户。同名已存在直接报错（防止认领他人账号）。返回 (user_id, created)。"""
+def _create_user(idc, id_store, username, given_name, family_name, email,
+                 adopt_existing: bool = False) -> tuple[str, bool]:
+    """创建 IDC 用户。返回 (user_id, created)。
+
+    同名已存在时：首次执行直接报错（防止认领他人账号）；重试 / 中断恢复（adopt_existing=True）时，
+    同名用户可能是上一次执行建到一半留下的，只有邮箱（不区分大小写）与本申请一致才接着往下走，
+    不一致就报错，防止把一个无关的已有用户加进组和积分池。
+    """
     try:
         resp = idc.create_user(
             IdentityStoreId=id_store,
@@ -65,9 +71,57 @@ def _create_user(idc, id_store, username, given_name, family_name, email) -> tup
         )
         return resp["UserId"], True
     except ClientError as exc:
-        if exc.response["Error"]["Code"] == "ConflictException":
+        if exc.response["Error"]["Code"] != "ConflictException":
+            raise
+        if not adopt_existing:
             raise RuntimeError(f"用户名 '{username}' 在 IDC 中已存在，请更换用户名") from exc
+    user_id = idc.get_user_id(
+        IdentityStoreId=id_store,
+        AlternateIdentifier={"UniqueAttribute": {"AttributePath": "userName", "AttributeValue": username}},
+    )["UserId"]
+    emails = [e.get("Value", "") for e in
+              idc.describe_user(IdentityStoreId=id_store, UserId=user_id).get("Emails") or []]
+    if email.lower() not in {e.lower() for e in emails}:
+        raise RuntimeError(
+            f"IDC 中已有同名用户 '{username}'，但它的邮箱（{', '.join(emails) or '空'}）与本申请的邮箱"
+            f"（{email}）不一致，可能是无关的已有账号，没有接管。请核对后让申请人换用户名重新申请")
+    return user_id, False
+
+
+def group_exists(group_name: str) -> bool:
+    """IDC 里是否有这个组（按 displayName）。查询本身失败时抛异常，由调用方决定放行还是拦下。"""
+    idc, id_store = _idc()
+    try:
+        idc.get_group_id(
+            IdentityStoreId=id_store,
+            AlternateIdentifier={"UniqueAttribute": {
+                "AttributePath": "displayName", "AttributeValue": group_name}},
+        )
+        return True
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+            return False
         raise
+
+
+def idc_username_by_email(email: str) -> str | None:
+    """按邮箱查 IDC 已有用户，返回用户名；没有返回 None。查询本身失败时抛异常。
+
+    用 GetUserId 的 emails.value 唯一属性查询，一次调用，不随用户数增长。
+    2026-12-02 在真实 Identity Center 实测：emails.value 可用，且不区分大小写
+    （avamd@amazon.com 与 AVAMD@Amazon.com 返回同一个 UserId），所以不需要分页 ListUsers。
+    """
+    idc, id_store = _idc()
+    try:
+        user_id = idc.get_user_id(
+            IdentityStoreId=id_store,
+            AlternateIdentifier={"UniqueAttribute": {"AttributePath": "emails.value", "AttributeValue": email}},
+        )["UserId"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+            return None
+        raise
+    return idc.describe_user(IdentityStoreId=id_store, UserId=user_id).get("UserName") or user_id
 
 
 def _add_to_group(idc, id_store, user_id: str, group_name: str) -> bool:
@@ -96,8 +150,12 @@ def _seat_warning(reason: str) -> str:
 # ---------------------------------------------------------------------------
 
 def provision(username: str, email: str, given_name: str, family_name: str,
-              group_name: str, usage_limit: float | None = None) -> ProvisionResult:
-    """开通 Kiro 账号并加入积分池。成功后 result.user_id 即稳定锚点。"""
+              group_name: str, usage_limit: float | None = None,
+              adopt_existing: bool = False) -> ProvisionResult:
+    """开通 Kiro 账号并加入积分池。成功后 result.user_id 即稳定锚点。
+
+    adopt_existing=True 用于重试 / 中断恢复：同名 IDC 用户邮箱一致时接着做后面几步（见 _create_user）。
+    """
     result = ProvisionResult(success=False)
     try:
         idc, id_store = _idc()
@@ -108,7 +166,7 @@ def provision(username: str, email: str, given_name: str, family_name: str,
 
     steps = [
         ("create_user", lambda: _step_create_user(result, idc, id_store, username,
-                                                  given_name, family_name, email)),
+                                                  given_name, family_name, email, adopt_existing)),
         ("add_to_group", lambda: result.steps_succeeded.append(
             "group_added" if _add_to_group(idc, id_store, result.user_id, group_name)
             else "group_already_member")),
@@ -137,8 +195,10 @@ def provision(username: str, email: str, given_name: str, family_name: str,
     return result
 
 
-def _step_create_user(result, idc, id_store, username, given_name, family_name, email):
-    user_id, created = _create_user(idc, id_store, username, given_name, family_name, email)
+def _step_create_user(result, idc, id_store, username, given_name, family_name, email,
+                      adopt_existing=False):
+    user_id, created = _create_user(idc, id_store, username, given_name, family_name, email,
+                                    adopt_existing)
     result.user_id = user_id
     result.steps_succeeded.append("user_created" if created else "user_exists")
 
@@ -230,6 +290,8 @@ def bulk_cancel(user_ids: list[str]) -> list[dict]:
     """回收 = 移出积分池 + 清个人上限 + 删 IDC 用户 + 删映射（副账号回收，不可逆）。
 
     四件事一起做，避免残留孤儿记录（IDC 已删但映射还在 → 界面出现幽灵账号）。
+    不在积分池里的账号（已停用、开通中途失败留下的）同样能回收：remove_member 对不在池中视为成功，
+    IDC 用户已经不存在也视为成功，照样删映射。
     """
     from app.mapping_store import MappingStore
 
@@ -250,7 +312,12 @@ def bulk_cancel(user_ids: list[str]) -> list[dict]:
                     pool.set_limit("USER", uid, None)
                 except Exception:  # noqa: BLE001
                     logger.warning("bulk_cancel: clear limit failed for %s", uid)
-            idc.delete_user(IdentityStoreId=id_store, UserId=uid)
+            try:
+                idc.delete_user(IdentityStoreId=id_store, UserId=uid)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                    raise
+                logger.info("bulk_cancel: IDC user %s already gone, clean mapping only", uid)
             mapping.delete(uid)
             results.append({"user_id": uid, "success": True, "error": ""})
         except Exception as exc:  # noqa: BLE001

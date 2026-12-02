@@ -56,6 +56,8 @@ export interface Me {
   open_id: string
   name: string
   is_admin: boolean
+  require_feishu_email_match: boolean  // 开启后申请邮箱必须等于飞书登录邮箱
+  feishu_email: string                 // 飞书登录邮箱（没有权限或旧登录时为空）
   accounts: Account[]   // 积分池版每人最多一个账号
   suggested_username: string
 }
@@ -70,6 +72,8 @@ export interface ReqItem {
   result: any
   review_comment?: string
   created_at: number
+  reviewed_at?: number
+  exec_started_at?: number  // 最近一次开始执行的时间（判断 approved 是否卡住）
 }
 
 export const getMe = () => api.get<Me>('/api/auth/me').then((r) => r.data)
@@ -83,6 +87,8 @@ export const adminRequests = (status?: string) =>
 export const approve = (id: string) => api.post(`/api/admin/requests/${id}/approve`)
 export const reject = (id: string, comment = '') =>
   api.post(`/api/admin/requests/${id}/reject`, { comment })
+// 重新执行失败的申请，或卡在 approved 超过 2 分钟的申请
+export const retryRequest = (id: string) => api.post(`/api/admin/requests/${id}/retry`)
 
 export interface AccountRow {
   kiro_user_id: string

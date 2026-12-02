@@ -77,6 +77,13 @@ class ApprovalService:
                 "error": f"该飞书用户已有 Kiro 账号（{existing[0].kiro_username}），每人只能有一个账号，本次未开通",
                 "error_step": "validate"})
             return
+        group = p.get("group") or settings.kiro_group_name
+        if not settings.group_allowed(group):  # 白名单在提交后被收紧，或申请绕过了提交校验
+            self.requests.update_fields(req.request_id, status=FAILED, result={
+                "error": f"分组 '{group}' 不在白名单 ALLOWED_GROUPS 里，本次未开通（没有创建用户）。"
+                         "确实需要这个组的话，先把它加进 ALLOWED_GROUPS 并重启服务，再让申请人重新申请",
+                "error_step": "validate_allowlist"})
+            return
         result = provisioner.provision(
             username=p["username"], email=p["email"],
             given_name=p.get("given_name", ""), family_name=p.get("family_name", ""),

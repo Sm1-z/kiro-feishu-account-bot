@@ -70,6 +70,7 @@ export interface ReqItem {
   result: any
   review_comment?: string
   created_at: number
+  group_allowed?: boolean | null  // 仅管理员列表：开通申请的组是否在 ALLOWED_GROUPS 里；null = 没启用白名单
 }
 
 export const getMe = () => api.get<Me>('/api/auth/me').then((r) => r.data)
@@ -190,7 +191,12 @@ export const setLimit = (scope: 'USER' | 'POOL', scope_id: string, usage_limit: 
   api.post('/api/admin/limits', { scope, scope_id, usage_limit })
 
 export const createGroup = (group_name: string) =>
-  api.post('/api/admin/groups', { group_name })
+  api.post<{ group_id: string; group_name: string; allowed: boolean }>('/api/admin/groups', { group_name })
+    .then((r) => r.data)
+
+// 分组管理：IDC 全部组（不受白名单过滤）；allowed_groups 为空 = 没启用白名单
+export interface AdminGroups { allowed_groups: string[]; groups: { name: string; allowed: boolean }[] }
+export const getAdminGroups = () => api.get<AdminGroups>('/api/admin/groups').then((r) => r.data)
 
 // ---- 停用（移出积分池）/ 回收 / 恢复 / 重新分配席位 ----
 export interface BatchResult {

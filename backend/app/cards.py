@@ -9,11 +9,23 @@
 """
 from __future__ import annotations
 
+from app.config import settings
+
 TYPE_LABEL = {"apply": "开通账号", "limit_change": "调整用量上限"}
 
 
 def _limit_text(v) -> str:
     return f"{v} credits / 月" if v not in (None, "") else "默认（组上限或 profile 默认上限）"
+
+
+def group_line(payload: dict) -> str:
+    """开通申请的分组行（lark_md）：组名加粗单独一行；配了白名单且组不在里面时加红字标注。"""
+    group = payload.get("group") or ""
+    name = group or f"{settings.kiro_group_name}（默认组）"
+    line = f"**分组：{name}**"
+    if settings.group_allowlist_flag(group) is False:
+        line += " <font color='red'>⚠ 不在白名单 ALLOWED_GROUPS</font>"
+    return line
 
 
 def _fields(req_type: str, applicant: str, payload: dict, pool_hint: str = "") -> list[dict]:
@@ -22,7 +34,6 @@ def _fields(req_type: str, applicant: str, payload: dict, pool_hint: str = "") -
         rows += [
             f"**用户名**：{payload.get('username', '')}",
             f"**邮箱**：{payload.get('email', '')}",
-            f"**分组**：{payload.get('group', '')}",
             f"**用量上限**：{_limit_text(payload.get('usage_limit'))}",
         ]
     elif req_type == "limit_change":
@@ -34,6 +45,8 @@ def _fields(req_type: str, applicant: str, payload: dict, pool_hint: str = "") -
     if payload.get("reason"):
         rows.append(f"**理由**：{payload['reason']}")
     elements = [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(rows)}}]
+    if req_type == "apply":  # 分组单独一个块，审批人一眼能看到申请的是哪个组
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": group_line(payload)}})
     if pool_hint:
         elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": pool_hint}]})
     return elements

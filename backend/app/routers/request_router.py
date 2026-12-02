@@ -93,6 +93,11 @@ def apply(body: ApplyIn, user: CurrentUser = Depends(current_user)):
                                  "账号被停用的话请联系管理员恢复")
     if any(r.type == APPLY and r.status in (PENDING, APPROVED) for r in reqs.list_by_user(user.open_id)):
         raise HTTPException(400, "你已有一条开通申请在处理中，请等审批结果")
+    # 组白名单（ALLOWED_GROUPS）：接口直接提交下拉以外的组也要拦下；空组按默认组判断
+    group = body.group or settings.kiro_group_name
+    if not settings.group_allowed(group):
+        raise HTTPException(400, f"分组 '{group}' 不在可申请的分组范围内，请从下拉列表选择；"
+                                 "需要这个组请联系管理员把它加进 ALLOWED_GROUPS")
 
     # 用户名占用：先查映射表（平台开的账号），再实查 IDC——IDC 里可能有
     # 非平台创建的存量用户（如 SRE 手工建的），只查映射表拦不住，
@@ -150,27 +155,36 @@ def mine(user: CurrentUser = Depends(current_user)):
     return [r.__dict__ for r in RequestStore().list_by_user(user.open_id)]
 
 
+def list_idc_groups() -> list[str]:
+    """IDC 全部组的显示名（排序）。失败直接抛出，由调用方决定怎么降级。"""
+    from app.aws import get_identity_store_id, get_session
+    session = get_session()
+    id_store = get_identity_store_id(session)
+    idc = session.client("identitystore", region_name=settings.aws_region)
+    names, kwargs = [], {"IdentityStoreId": id_store}
+    while True:
+        resp = idc.list_groups(**kwargs)
+        names.extend(g["DisplayName"] for g in resp.get("Groups", []))
+        token = resp.get("NextToken")
+        if not token:
+            break
+        kwargs["NextToken"] = token
+    return sorted(names)
+
+
 @router.get("/groups")
 def groups(_: CurrentUser = Depends(current_user)):
-    """可申请的分组：从 IDC 动态拉取 list_groups。
+    """可申请的分组：从 IDC 动态拉取 list_groups，配置了 ALLOWED_GROUPS 时只返回白名单里的组。
 
     避免前端写死组名（换客户/环境无需改代码重新 build）。失败时降级为
-    配置里的默认组，保证申请表单仍可用。
+    配置里的默认组（配了白名单就降级为白名单本身），保证申请表单仍可用。
     """
-    from app.aws import get_identity_store_id, get_session
+    allowed = settings.allowed_group_set()
     try:
-        session = get_session()
-        id_store = get_identity_store_id(session)
-        idc = session.client("identitystore", region_name=settings.aws_region)
-        names, kwargs = [], {"IdentityStoreId": id_store}
-        while True:
-            resp = idc.list_groups(**kwargs)
-            names.extend(g["DisplayName"] for g in resp.get("Groups", []))
-            token = resp.get("NextToken")
-            if not token:
-                break
-            kwargs["NextToken"] = token
-        return sorted(names)
+        names = list_idc_groups()
     except Exception:
         logger.exception("拉取 IDC 分组失败，降级为默认组")
+        if allowed:
+            return sorted(allowed)
         return [settings.kiro_group_name] if settings.kiro_group_name else []
+    return [n for n in names if not allowed or n in allowed]

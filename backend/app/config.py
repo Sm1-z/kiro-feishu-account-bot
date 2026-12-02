@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     sso_instance_arn: str = Field(default="")
     kiro_sign_in_url: str = Field(default="")
     kiro_group_name: str = Field(default="Q")
+    # 可申请的 IdC 组白名单（组显示名，逗号分隔，区分大小写）。留空 = 不限制，下拉列出全部 IdC 组。
+    # 只约束员工申请（下拉、提交、审批执行）；管理员新建分组、手工绑定、存量导入不受影响。
+    allowed_groups: str = Field(default="")
 
     # ---- Kiro 积分池（credit pool）----
     # 均可留空：运行时自动解析（account_id 用 STS，pool_arn 用 ListProfiles 的 creditPools）
@@ -60,6 +63,18 @@ class Settings(BaseSettings):
 
     def admin_id_set(self) -> set[str]:
         return {s.strip() for s in self.admin_open_ids.split(",") if s.strip()}
+
+    def allowed_group_set(self) -> set[str]:
+        return {s.strip() for s in self.allowed_groups.split(",") if s.strip()}
+
+    def group_allowed(self, group: str) -> bool:
+        """组是否可申请。白名单为空时不限制，一律 True。空组名按默认组 KIRO_GROUP_NAME 判断。"""
+        allowed = self.allowed_group_set()
+        return not allowed or (group or self.kiro_group_name) in allowed
+
+    def group_allowlist_flag(self, group: str) -> bool | None:
+        """给界面用：白名单为空返回 None（不判断），否则返回是否在白名单里。"""
+        return self.group_allowed(group) if self.allowed_group_set() else None
 
 
 @lru_cache

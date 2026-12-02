@@ -11,6 +11,10 @@ from __future__ import annotations
 
 TYPE_LABEL = {"apply": "开通账号", "limit_change": "调整用量上限"}
 
+# update_multi=true：共享卡片，更新对所有接收人可见。延时更新接口对非共享卡片必须传 open_ids，
+# PATCH 接口也要求更新前后都声明它。
+_CONFIG = {"wide_screen_mode": True, "update_multi": True}
+
 
 def _limit_text(v) -> str:
     return f"{v} credits / 月" if v not in (None, "") else "默认（组上限或 profile 默认上限）"
@@ -43,7 +47,7 @@ def build_approval_card(request_id: str, req_type: str, applicant: str, payload:
                         pool_hint: str = "") -> dict:
     """待审批卡片（含按钮）。pool_hint：积分池现状一句话（剩余 credits / 席位），帮助审批人判断。"""
     return {
-        "config": {"wide_screen_mode": True},
+        "config": dict(_CONFIG),
         "header": {"template": "orange",
                    "title": {"tag": "plain_text", "content": f"🔔 Kiro 申请待审批 · {TYPE_LABEL.get(req_type, req_type)}"}},
         "elements": _fields(req_type, applicant, payload, pool_hint) + [
@@ -59,7 +63,7 @@ def build_approval_card(request_id: str, req_type: str, applicant: str, payload:
 
 def build_processing_card(req_type: str, applicant: str, payload: dict, reviewer: str) -> dict:
     return {
-        "config": {"wide_screen_mode": True},
+        "config": dict(_CONFIG),
         "header": {"template": "blue",
                    "title": {"tag": "plain_text", "content": f"⏳ 处理中 · {TYPE_LABEL.get(req_type, req_type)}"}},
         "elements": _fields(req_type, applicant, payload) + [
@@ -76,7 +80,7 @@ def build_final_card(req_type: str, applicant: str, payload: dict, reviewer: str
     if detail:
         note += f" · {detail}"
     return {
-        "config": {"wide_screen_mode": True},
+        "config": dict(_CONFIG),
         "header": {"template": template,
                    "title": {"tag": "plain_text", "content": f"{icon} · {TYPE_LABEL.get(req_type, req_type)}"}},
         "elements": _fields(req_type, applicant, payload) + [
@@ -106,7 +110,7 @@ def build_user_result_card(req_type: str, payload: dict, success: bool,
             rows.append(f"**原因**：{reason}")
         template, title = "red", "❌ 申请未通过"
     return {
-        "config": {"wide_screen_mode": True},
+        "config": dict(_CONFIG),
         "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
         "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(rows)}}],
     }

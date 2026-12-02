@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 from app import cards
 from app.approval import ApprovalService
@@ -21,28 +22,41 @@ from app.request_store import APPROVED, EXECUTED, PENDING
 logger = logging.getLogger(__name__)
 
 
-def _run_execution(request_id: str, reviewer_name: str) -> None:
+# 延时更新必须在回调响应发出之后调用，并行或提前会「更新失败或更新后立即复原」（飞书文档）。
+# 后台线程在回调返回前就启动了，所以第一次用 token 前至少等这么久。
+_DELAY_UPDATE_AFTER = 1.0
+
+
+def _run_execution(request_id: str, reviewer_name: str,
+                   card_token: str = "", acted_mid: str = "") -> None:
     """后台线程：执行已 approved 的申请 + 通知。"""
     try:
         svc = ApprovalService()
         req = svc.execute_approved(request_id)
         if req:
-            svc.notify_after_execution(req, reviewer_name)
+            svc.notify_after_execution(req, reviewer_name,
+                                       card_token=card_token, acted_mid=acted_mid)
     except Exception:
         logger.exception("后台执行审批失败: %s", request_id)
 
 
-def _update_cards(req, card: dict) -> None:
+def _update_cards(req, card: dict, card_token: str = "", acted_mid: str = "") -> None:
     from app import feishu
-    for mid in req.notify_message_ids:
-        try:
-            feishu.update_card(mid, card)
-        except Exception:
-            logger.exception("更新审批卡片失败: %s", mid)
+    feishu.refresh_cards(req.notify_message_ids, card,
+                         card_token=card_token, acted_mid=acted_mid)
 
 
-def _process_card_action(action: str, request_id: str, open_id: str) -> None:
-    """后台线程：读申请 → 防重抢占 → 执行 → 更新所有审批卡片 / 通知申请人。"""
+def _process_card_action(action: str, request_id: str, open_id: str,
+                         card_token: str = "", acted_mid: str = "",
+                         received_at: float = 0.0) -> None:
+    """后台线程：读申请 → 防重抢占 → 执行 → 更新所有审批卡片 / 通知申请人。
+
+    card_token 同一个最多用 2 次：通过 = 处理中 + 终态；拒绝 / 已处理 = 终态一次。
+    """
+    if card_token:
+        wait = received_at + _DELAY_UPDATE_AFTER - time.time()
+        if wait > 0:
+            time.sleep(wait)
     try:
         svc = ApprovalService()
         req = svc.requests.get(request_id)
@@ -54,19 +68,23 @@ def _process_card_action(action: str, request_id: str, open_id: str) -> None:
             # 已被处理（另一位管理员 / Web 后台）：把卡片刷成无按钮终态，防其它端按钮回退
             _update_cards(req, cards.build_final_card(
                 req.type, req.user_name, req.payload, "管理员",
-                approved=req.status in (APPROVED, EXECUTED)))
+                approved=req.status in (APPROVED, EXECUTED)),
+                card_token=card_token, acted_mid=acted_mid)
             return
         if action == "approve":
             if not svc.claim_approve(request_id, open_id):
                 return
             _update_cards(req, cards.build_processing_card(
-                req.type, req.user_name, req.payload, reviewer_name))
-            _run_execution(request_id, reviewer_name)
+                req.type, req.user_name, req.payload, reviewer_name),
+                card_token=card_token, acted_mid=acted_mid)
+            _run_execution(request_id, reviewer_name,
+                           card_token=card_token, acted_mid=acted_mid)
         else:
             if not svc.claim_reject(request_id, open_id):
                 return
             req = svc.requests.get(request_id) or req
-            svc.notify_after_execution(req, reviewer_name)  # 拒绝：刷终态卡片 + 通知申请人
+            svc.notify_after_execution(req, reviewer_name,  # 拒绝：刷终态卡片 + 通知申请人
+                                       card_token=card_token, acted_mid=acted_mid)
     except Exception:
         logger.exception("处理卡片回调失败: %s", request_id)
 
@@ -97,7 +115,11 @@ def handle_card_action(data):
         toast.content = "未知操作"
         return resp
 
-    threading.Thread(target=_process_card_action, args=(action, request_id, open_id),
+    card_token = getattr(event, "token", None) or ""
+    ctx = getattr(event, "context", None)
+    acted_mid = (getattr(ctx, "open_message_id", None) or "") if ctx else ""
+    threading.Thread(target=_process_card_action,
+                     args=(action, request_id, open_id, card_token, acted_mid, time.time()),
                      daemon=True).start()
     toast.type = "info"
     toast.content = "已受理，正在处理…" if action == "approve" else "已受理，正在处理拒绝…"

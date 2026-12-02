@@ -401,7 +401,8 @@ def test_set_limit_user_audited_and_snapshot(client):
     assert MappingStore().get("u1").usage_limit == 300
     reqs = client.get("/api/admin/requests", headers=_auth(ADMIN, "Admin")).json()
     audit = [q for q in reqs if q["type"] == "limit_set"][0]
-    assert audit["payload"]["to"] == "300" and audit["payload"]["username"] == "zhangsan"
+    assert audit["payload"]["to"] == 300 and audit["payload"]["username"] == "zhangsan"
+    assert audit["payload"]["from"] == "无"  # effective_limit 为 None = 原来无上限
 
 
 def test_set_limit_pool_remove_and_validation(client):
@@ -454,14 +455,15 @@ def test_short_jwt_secret_fails_closed(client, monkeypatch):
 def test_oauth_callback_requires_matching_state_cookie(client):
     with patch("app.routers.auth_router.feishu.oauth_exchange_user",
                return_value={"open_id": USER, "name": "张三"}) as ex:
-        # 没有 cookie：拒绝，且不去换 code
+        # 没有 cookie：拒绝（302 回登录页带提示），且不去换 code
         r = client.get("/api/auth/feishu/callback?code=c1&state=s1", follow_redirects=False)
-        assert r.status_code == 400
+        assert r.status_code == 302 and r.headers["location"].endswith("/login?error=state_expired")
         ex.assert_not_called()
         # cookie 与 state 不一致：拒绝
         client.cookies.set("kiro_oauth_state", "other", path="/api/auth/feishu")
-        assert client.get("/api/auth/feishu/callback?code=c1&state=s1",
-                          follow_redirects=False).status_code == 400
+        bad = client.get("/api/auth/feishu/callback?code=c1&state=s1", follow_redirects=False)
+        assert bad.status_code == 302 and "error=state_expired" in bad.headers["location"]
+        ex.assert_not_called()
         # 一致：发 token，token 只出现在 fragment 里
         client.cookies.clear()
         client.cookies.set("kiro_oauth_state", "s1", path="/api/auth/feishu")

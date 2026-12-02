@@ -31,7 +31,7 @@ class LimitChangeIn(BaseModel):
 
 
 class ReviewIn(BaseModel):
-    comment: str = ""
+    comment: str = Field(default="", max_length=500)  # 拒绝理由（选填），会显示在申请人的结果卡片里
 
 
 class LimitSetIn(BaseModel):

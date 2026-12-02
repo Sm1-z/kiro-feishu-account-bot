@@ -94,17 +94,42 @@ reqs.create(Request(user_open_id="ou_zhouba", user_name="周八", type="limit_ch
                     payload={"username": "zhouba-new2", "requested_limit": 500}, result={"new_limit": 500}))
 
 # ---- patch 外部数据源为演示数据（预付池，4 个席位全部占满，赵六等待席位）----
+# 用量按当前日期生成：本月已用 = 日均 × 本账期已过天数，任何一天运行日均都是约 63.5 credits/天，
+# 月度 2000 credits 够用到月底（不会出现「预计今天耗尽」）；最后活跃、购买时间都相对今天。
+_now = _dt.datetime.now(_dt.timezone.utc)
+_cycle_start = _now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+_elapsed = max((_now - _cycle_start).total_seconds() / 86400, 1 / 24)  # 本账期已过天数（与 pool.summarize 同口径）
+
+
+def _ago(days: int) -> str:
+    return (_now - _dt.timedelta(days=days)).date().isoformat()
+
+
+def _in_cycle_ago(days: int) -> str:
+    """本月内的「最后活跃」：不早于账期第一天。"""
+    return max(_now - _dt.timedelta(days=days), _cycle_start).date().isoformat()
+
+
+def _month(per_day: float, msgs_per_day: float, active_ratio: float, last_days_ago: int, cap: float | None = None) -> dict:
+    credits = round(per_day * _elapsed, 1)
+    if cap is not None:
+        credits = min(credits, cap)
+    return {"credits": credits, "overage": 0.0, "messages": int(msgs_per_day * _elapsed),
+            "active_days": max(1, int(_elapsed * active_ratio + 0.5)), "last_active": _in_cycle_ago(last_days_ago)}
+
+
 DEMO_USAGE = {
-    "u-001": {"messages": 4210, "conversations": 320, "credits": 2862.5, "overage": 0, "last_active": "2026-11-26", "active_days": 41},
-    "u-002": {"messages": 102, "conversations": 12, "credits": 35.3, "overage": 0, "last_active": "2026-11-12", "active_days": 6},
-    "u-003": {"messages": 2874, "conversations": 201, "credits": 1540.8, "overage": 0, "last_active": "2026-11-26", "active_days": 38},
-    "u-004": {"messages": 6031, "conversations": 455, "credits": 3204.2, "overage": 0, "last_active": "2026-11-26", "active_days": 45},
+    "u-001": {"messages": 4210, "conversations": 320, "credits": 2862.5, "overage": 0, "last_active": _ago(1), "active_days": 41},
+    "u-002": {"messages": 102, "conversations": 12, "credits": 35.3, "overage": 0, "last_active": _ago(20), "active_days": 6},
+    "u-003": {"messages": 2874, "conversations": 201, "credits": 1540.8, "overage": 0, "last_active": _ago(1), "active_days": 38},
+    "u-004": {"messages": 6031, "conversations": 455, "credits": 3204.2, "overage": 0, "last_active": _ago(1), "active_days": 45},
 }
+# 日均合计约 63.5 credits/天（钱七几乎不用，演示「长期不用的账号」筛选）
 DEMO_MONTH_USAGE = {
-    "u-001": {"credits": 820.0, "overage": 0.0, "messages": 1980, "active_days": 18, "last_active": "2026-11-26"},
-    "u-002": {"credits": 35.0, "overage": 0.0, "messages": 102, "active_days": 2, "last_active": "2026-11-12"},
-    "u-003": {"credits": 410.0, "overage": 0.0, "messages": 974, "active_days": 15, "last_active": "2026-11-26"},
-    "u-004": {"credits": 640.0, "overage": 0.0, "messages": 1531, "active_days": 20, "last_active": "2026-11-26"},
+    "u-001": _month(27.3, 66, 0.6, 1),
+    "u-002": _month(1.2, 3.4, 0.1, 20, cap=35.0),
+    "u-003": _month(13.7, 32, 0.5, 1),
+    "u-004": _month(21.3, 51, 0.7, 1),
 }
 DEMO_LIVE = {
     "u-001": {"status": "SEATED", "direct": True, "activated_at": None},
@@ -142,12 +167,11 @@ from app.routers import request_router as req_router_mod
 
 DEMO_CTX = pool_mod.PoolContext("111122223333", settings.aws_region, "arn:aws:sso:::instance/ssoins-demo",
                                 "arn:aws:sso::111122223333:application/ssoins-demo/apl-demo", "PREPAID")
-_now = _dt.datetime.now(_dt.timezone.utc)
-_cycle_start = _now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 DEMO_ENTITLEMENTS = [
     {"effectiveAt": _cycle_start.timestamp(), "entitlementType": "POOL_SUBSCRIPTION",
      "details": {"poolSubscription": {"quotaPerSeat": 500.0, "seatCount": 4,
-                                      "usage": {"quantity": 2000.0, "currentUsage": 1905.0}}}},
+                                      "usage": {"quantity": 2000.0, "currentUsage": round(
+                                          sum(v["credits"] for v in DEMO_MONTH_USAGE.values()), 1)}}}},
     {"entitlementId": "demo-addon-1", "effectiveAt": (_now - _dt.timedelta(days=17)).timestamp(),
      "expiresAt": (_now + _dt.timedelta(days=348)).timestamp(), "entitlementType": "ADDON",
      "details": {"addon": {"source": "MANUAL", "usage": {"quantity": 1000.0, "currentUsage": 0.0}}}},

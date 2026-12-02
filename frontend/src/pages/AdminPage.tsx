@@ -10,7 +10,7 @@ import {
 } from 'antd'
 import {
   adminRequests, approve, reject, getAccounts, getGroups, createGroup, getUnlinked, getFeishuUsers,
-  linkUnlinked, deactivateAccounts, reactivateAccounts, retrySeats, getUsageHistory, getPool, setLimit,
+  linkUnlinked, unlinkMapping, deactivateAccounts, reactivateAccounts, retrySeats, getUsageHistory, getPool, setLimit,
   isAccountActive, LIMIT_SCOPE_LABEL,
   ReqItem, AccountRow, UnlinkedAccount, FeishuUser, BatchResult, UsageHistory, PoolInfo,
 } from '../api'
@@ -22,6 +22,18 @@ const { Title } = Typography
 const TYPE_LABEL: Record<string, string> = {
   apply: '开通', limit_change: '调整上限', limit_set: '设置上限',
   deactivate: '停用（移出池）', recycle: '回收', reactivate: '恢复', seat_retry: '重新分配席位',
+  link: '绑定', unlink: '解绑',
+}
+const LINK_SOURCE: Record<string, string> = { import: '存量导入', manual: '手工绑定', admin: '账号总览' }
+
+// limit_set 审计的 from / to：新记录是数字或「无」；兼容旧记录的 "None"、"150.0"、"删除"、
+// 以及 USER 级写进去的 effective_limit dict 字面量（"{'limit': 120.0, 'scope': 'USER', ...}"）
+const fmtAuditLimit = (v: any): string => {
+  if (v === null || v === undefined || v === '' || v === 'None' || v === '删除' || v === '无') return '无'
+  if (typeof v === 'number') return v.toLocaleString()
+  const s = String(v)
+  const m = s.match(/'limit':\s*([\d.]+)/) || s.match(/^\s*([\d.]+)\s*$/)
+  return m ? Number(m[1]).toLocaleString() : s
 }
 const STATUS_COLOR: Record<string, string> = {
   pending: 'orange', approved: 'blue', executed: 'green', failed: 'red', rejected: 'default',
@@ -44,6 +56,9 @@ const poolTag = (r: AccountRow) => {
   return <Tag color="red">不在池中</Tag>
 }
 const limitCell = (r: AccountRow) => {
+  // 停用期间查不到生效上限，但个人上限还在，恢复后自动生效
+  if (r.limit_suspended)
+    return <span title="账号停用期间个人上限保留，恢复后自动生效">{r.limit?.toLocaleString()}（停用中）</span>
   if (r.limit_scope == null) return dash
   if (r.limit_scope === 'NONE') return <Tag>无上限</Tag>
   return <span>{r.limit?.toLocaleString()} <Tag style={{ marginLeft: 2, fontSize: 11 }}
@@ -61,7 +76,9 @@ const reqDetail = (r: ReqItem) => {
   switch (r.type) {
     case 'apply': return `${p.username} · ${p.email} · ${p.group || '默认组'} · 上限 ${p.usage_limit ? `${p.usage_limit} credits/月` : '默认'}${p.reason ? ` · 理由：${p.reason}` : ''}`
     case 'limit_change': return `${p.username}：${p.current_limit ?? '默认'} → ${p.requested_limit} credits/月${p.reason ? ` · 理由：${p.reason}` : ''}`
-    case 'limit_set': return `${p.scope === 'POOL' ? 'profile 默认上限' : p.username}：${p.from} → ${p.to}`
+    case 'limit_set': return `${p.scope === 'POOL' ? 'profile 默认上限' : p.username}：${fmtAuditLimit(p.from)} → ${fmtAuditLimit(p.to)}`
+    case 'link': case 'unlink':
+      return `${p.username} ${r.type === 'link' ? '→' : '✕'} 飞书用户 ${p.feishu_name || p.feishu_open_id}${p.source ? `（${LINK_SOURCE[p.source] || p.source}）` : ''}`
     default: return p.username || JSON.stringify(p)
   }
 }
@@ -145,13 +162,22 @@ function RequestsPanel() {
   }
   useEffect(() => { load() }, [filter])
 
+  // 请求进行中：该行的通过 / 拒绝按钮都禁用，确认按钮转圈，防止连点
+  const [busy, setBusy] = useState('')
+  const [rejectTarget, setRejectTarget] = useState<ReqItem | null>(null)
+  const [rejectReason, setRejectReason] = useState('')
   const doApprove = async (id: string) => {
+    setBusy(id)
     try { await approve(id); message.success('已受理，正在执行'); setTimeout(load, 1500) }
-    catch (e: any) { message.error(e.response?.data?.detail || '失败') }
+    catch (e: any) { message.error(e.response?.data?.detail || '失败') } finally { setBusy('') }
   }
-  const doReject = async (id: string) => {
-    try { await reject(id); message.success('已拒绝'); load() }
-    catch (e: any) { message.error(e.response?.data?.detail || '失败') }
+  const doReject = async () => {
+    if (!rejectTarget) return
+    setBusy(rejectTarget.request_id)
+    try {
+      await reject(rejectTarget.request_id, rejectReason.trim())
+      message.success('已拒绝'); setRejectTarget(null); load()
+    } catch (e: any) { message.error(e.response?.data?.detail || '失败') } finally { setBusy('') }
   }
   const approveTitle = (r: ReqItem) =>
     r.type === 'apply' ? '确认通过？将建账号并加入积分池（后付池每人 $20/月，首月按天折算）'
@@ -173,12 +199,11 @@ function RequestsPanel() {
     { title: '操作', width: 140, render: (_: any, r: ReqItem) =>
       r.status === 'pending' ? (
         <Space>
-          <Popconfirm title={approveTitle(r)} onConfirm={() => doApprove(r.request_id)}>
-            <Button type="primary" size="small">通过</Button>
+          <Popconfirm title={approveTitle(r)} onConfirm={() => doApprove(r.request_id)} disabled={!!busy}>
+            <Button type="primary" size="small" disabled={!!busy} loading={busy === r.request_id && !rejectTarget}>通过</Button>
           </Popconfirm>
-          <Popconfirm title="确认拒绝？" onConfirm={() => doReject(r.request_id)}>
-            <Button danger size="small">拒绝</Button>
-          </Popconfirm>
+          <Button danger size="small" disabled={!!busy}
+            onClick={() => { setRejectReason(''); setRejectTarget(r) }}>拒绝</Button>
         </Space>
       ) : <span style={{ color: '#aaa' }}>已处理</span> },
   ]
@@ -196,6 +221,16 @@ function RequestsPanel() {
     >
       <Table rowKey="request_id" dataSource={rows} columns={cols} loading={loading}
         pagination={{ pageSize: 10 }} />
+      <Modal title={`拒绝申请 · ${rejectTarget?.user_name || ''}`} open={!!rejectTarget}
+        onCancel={() => setRejectTarget(null)} onOk={doReject} okText="确认拒绝"
+        okButtonProps={{ danger: true }} confirmLoading={!!rejectTarget && busy === rejectTarget.request_id}>
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          {rejectTarget && <span style={{ fontSize: 12 }}>{TYPE_LABEL[rejectTarget.type] || rejectTarget.type}：{reqDetail(rejectTarget)}</span>}
+          <Input.TextArea rows={3} maxLength={500} showCount value={rejectReason} data-testid="reject-reason"
+            onChange={(e) => setRejectReason(e.target.value)}
+            placeholder="拒绝理由（选填），会显示在申请人收到的飞书通知和「我的申请记录」里" />
+        </Space>
+      </Modal>
     </Card>
   )
 }
@@ -438,6 +473,13 @@ function AccountsPanel({ prepaid }: { prepaid: boolean }) {
       load(true)
     } catch (e: any) { message.error(e.response?.data?.detail || '恢复失败') }
   }
+  const doUnlink = async (r: AccountRow) => {
+    try {
+      await unlinkMapping(r.kiro_user_id)
+      message.success(`已解绑 ${r.kiro_username}（可以在「存量导入」重新绑定）`)
+      load(true)
+    } catch (e: any) { message.error(e.response?.data?.detail || '解绑失败') }
+  }
   const doRetrySeat = async (r: AccountRow) => {
     try {
       const one = (await retrySeats([r.kiro_user_id])).results[0]
@@ -521,6 +563,13 @@ function AccountsPanel({ prepaid }: { prepaid: boolean }) {
             <Button size="small" type="primary" ghost>恢复</Button>
           </Popconfirm>
         )}
+        <Popconfirm title={<div style={{ maxWidth: 320 }}>
+            解除 <b>{r.kiro_username}</b> 与飞书用户 <b>{r.feishu_name || r.feishu_open_id}</b> 的绑定？
+            <div style={{ fontSize: 12, color: '#888' }}>只删映射：IDC 用户、积分池状态和上限都不变；账号回到「存量导入」，可以重新绑定</div>
+          </div>}
+          onConfirm={() => doUnlink(r)}>
+          <Button size="small">解绑</Button>
+        </Popconfirm>
       </Space>
     ) },
   ]

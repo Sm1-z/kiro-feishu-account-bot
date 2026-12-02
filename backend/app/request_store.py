@@ -15,7 +15,7 @@
     request_id    (PK)   uuid
     user_open_id         申请人飞书 open_id
     user_name            申请人飞书姓名（快照）
-    type                 apply / limit_change / limit_set / deactivate / recycle / reactivate / seat_retry / retry
+    type                 apply / limit_change / limit_set / deactivate / recycle / reactivate / seat_retry / retry / link / unlink
     status               pending / approved / executed / failed / rejected
     payload              申请详情（dict）
     result               执行结果（dict：user_id+steps 或 error）
@@ -54,6 +54,8 @@ RECYCLE = "recycle"              # 管理员回收（移出池 + 删 IDC 用户 
 REACTIVATE = "reactivate"        # 管理员恢复 = 重新加入积分池（即时执行，纯审计记录）
 SEAT_RETRY = "seat_retry"        # 管理员对「等待席位」账号重新分配席位（预付池；纯审计记录）
 RETRY = "retry"                  # 重新执行失败 / 卡住的申请（管理员点重试或启动时自动恢复；纯审计记录）
+LINK = "link"                    # 管理员把 IDC 账号绑定给飞书用户（存量导入 / 手工绑定；只写映射，纯审计记录）
+UNLINK = "unlink"                # 管理员解除绑定（只删映射，不动 IDC 用户和积分池；纯审计记录）
 
 
 def _now() -> int:

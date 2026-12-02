@@ -274,6 +274,15 @@ def list_limits(force: bool = False) -> list[dict]:
     return _cached("limits", _READ_TTL, load, force)
 
 
+def user_limit_map(force: bool = False) -> dict:
+    """已设置的个人上限 {user_id: limit}。
+
+    停用（移出积分池）期间 GetEffectiveUsageLimit 查不到生效上限，但个人上限并没有删除，
+    恢复后自动生效；界面用这里的值显示「原上限（停用中）」，不显示成「无上限」。
+    """
+    return {x["scope_id"]: x["limit"] for x in list_limits(force) if x["scope"] == "USER" and x["scope_id"]}
+
+
 def profile_limit(force: bool = False) -> float | None:
     """profile 默认上限（每人每账期），未设置返回 None。"""
     return next((x["limit"] for x in list_limits(force) if x["scope"] == "POOL"), None)

@@ -255,7 +255,14 @@ class ApprovalService:
         """
         ok = req.status == EXECUTED
         res = req.result or {}
-        detail = res.get("warning", "") if ok else res.get("error", "执行失败")
+        if ok:
+            detail = res.get("warning", "")
+            reason = ""
+        elif req.status == REJECTED:  # 拒绝：原因是审批人填的理由（选填），不是执行错误
+            reason = req.review_comment or ""
+            detail = f"拒绝理由：{reason}" if reason else ""
+        else:
+            detail = reason = res.get("error", "执行失败")
         try:
             final = cards.build_final_card(req.type, req.user_name, req.payload,
                                            reviewer_name, approved=ok, detail=detail)
@@ -266,7 +273,7 @@ class ApprovalService:
         try:
             user_card = cards.build_user_result_card(
                 req.type, req.payload, success=ok,
-                sign_in_url=settings.kiro_sign_in_url, reason=detail,
+                sign_in_url=settings.kiro_sign_in_url, reason=reason,
                 warning=(req.result or {}).get("warning", "") if ok else "")
             feishu.send_card(req.user_open_id, user_card)
         except Exception:

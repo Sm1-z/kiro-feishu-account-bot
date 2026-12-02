@@ -41,6 +41,7 @@ export interface Account {
   pool_status: PoolStatus
   limit: number | null         // 生效上限（credits / 月）
   limit_scope: LimitScope
+  limit_suspended?: boolean    // 已停用：limit 是保留着的个人上限，恢复后生效
   month_credits: number | null // 本月已用（User Activity Report，日级延迟）
 }
 
@@ -108,6 +109,7 @@ export interface AccountRow {
   // 生效上限
   limit: number | null
   limit_scope: LimitScope
+  limit_suspended?: boolean    // 已停用：limit 是保留着的个人上限，恢复后生效
   limit_used_pct: number | null
   // 用量（User Activity Report；null = 报表不可用）
   usage_messages: number | null
@@ -244,6 +246,8 @@ export const getUnlinked = () =>
   api.get<UnlinkedAccount[]>('/api/admin/unlinked').then((r) => r.data)
 export const getFeishuUsers = () =>
   api.get<FeishuUser[]>('/api/admin/feishu-users').then((r) => r.data)
+// 解绑：只删映射，不动 IDC 用户和积分池
+export const unlinkMapping = (kiro_user_id: string) => api.delete(`/api/admin/mappings/${kiro_user_id}`)
 export const linkUnlinked = (kiro_user_id: string, feishu_open_id: string, feishu_name: string) =>
   api.post('/api/admin/unlinked/link', { kiro_user_id, feishu_open_id, feishu_name })
 

@@ -24,6 +24,8 @@ const poolTag = (a: Account) => {
 }
 
 const limitText = (a: Account) => {
+  if (a.limit_suspended)
+    return <span title="账号停用期间个人上限保留，恢复后自动生效">{a.limit?.toLocaleString()}（停用中）</span>
   if (a.limit_scope == null) return <span style={{ color: '#ccc' }}>—</span>
   if (a.limit_scope === 'NONE') return <span>不限 <Tag style={{ marginLeft: 4 }}>无上限</Tag></span>
   return <span>{a.limit?.toLocaleString()} <Tag style={{ marginLeft: 4 }}>{LIMIT_SCOPE_LABEL[a.limit_scope]}</Tag></span>
@@ -76,23 +78,27 @@ export default function Dashboard() {
   const emailLocked = !!me?.require_feishu_email_match && !!me?.feishu_email
   const pendingApply = reqs.some((r) => r.type === 'apply' && (r.status === 'pending' || r.status === 'approved'))
 
+  // 请求进行中禁用提交按钮，防止连点（连点会多发一次请求，第二次被「已有处理中申请」挡下）
+  const [submitting, setSubmitting] = useState(false)
   const submitApply = async () => {
     const v = await form.validateFields()
+    setSubmitting(true)
     try {
       await applyAccount({ ...v, usage_limit: v.usage_limit ?? null,
         ...(emailLocked ? { email: me!.feishu_email } : {}) })
       message.success('申请已提交，等待管理员审批')
       setApplyOpen(false); form.resetFields(); load()
-    } catch (e: any) { message.error(e.response?.data?.detail || '提交失败') }
+    } catch (e: any) { message.error(e.response?.data?.detail || '提交失败') } finally { setSubmitting(false) }
   }
 
   const submitLimit = async () => {
     const v = await limitForm.validateFields()
+    setSubmitting(true)
     try {
       await requestLimitChange({ kiro_user_id: limitTarget!.kiro_user_id, requested_limit: v.requested_limit, reason: v.reason })
       message.success('调整上限申请已提交')
       setLimitTarget(null); limitForm.resetFields(); load()
-    } catch (e: any) { message.error(e.response?.data?.detail || '提交失败') }
+    } catch (e: any) { message.error(e.response?.data?.detail || '提交失败') } finally { setSubmitting(false) }
   }
 
   // 状态 / 上限展示积分池实况（控制台直接移出 / 改上限不回写映射表，快照会滞后）
@@ -171,7 +177,7 @@ export default function Dashboard() {
         </Card>
       </Content>
 
-      <Modal title="申请新 Kiro 账号" open={applyOpen} onOk={submitApply}
+      <Modal title="申请新 Kiro 账号" open={applyOpen} onOk={submitApply} confirmLoading={submitting}
         onCancel={() => setApplyOpen(false)} okText="提交申请">
         <Form form={form} layout="vertical">
           <Form.Item name="username" label="用户名" rules={[{ required: true }]}>
@@ -208,7 +214,7 @@ export default function Dashboard() {
       </Modal>
 
       <Modal title={`申请调整上限 · ${limitTarget?.kiro_username}`} open={!!limitTarget}
-        onOk={submitLimit} onCancel={() => setLimitTarget(null)} okText="提交申请">
+        onOk={submitLimit} confirmLoading={submitting} onCancel={() => setLimitTarget(null)} okText="提交申请">
         <Form form={limitForm} layout="vertical">
           <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
             当前上限：{limitTarget ? limitText(limitTarget) : '—'}；本月已用：{limitTarget ? usedText(limitTarget) : '—'}

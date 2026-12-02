@@ -23,6 +23,33 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Kiro 账号管理平台（积分池版）", version="3.0.0-dev")
 
+class JsonCharsetMiddleware:
+    """所有 JSON 响应声明 charset=utf-8。
+
+    Starlette 的 JSONResponse（含 HTTPException / 校验错误的默认处理）只写 `application/json`，
+    Safari 遇到没声明字符集的响应会把中文显示成乱码（Chrome 默认按 UTF-8 解析所以正常）。
+    在 ASGI 层统一补上，路由和异常处理都不用改。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def _send(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    (k, b"application/json; charset=utf-8")
+                    if k.lower() == b"content-type" and v.strip().lower() == b"application/json" else (k, v)
+                    for k, v in message.get("headers", [])]
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
+app.add_middleware(JsonCharsetMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url],

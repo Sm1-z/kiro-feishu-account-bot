@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import threading
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -129,6 +130,13 @@ def list_accounts(force: bool = False, _: CurrentUser = Depends(require_admin)):
     usage = get_usage_by_user(force=force)
     month_usage = get_current_month_usage_by_user(force=force)
     month_available = bool(month_usage)
+    # 停用（不在池里）的账号查不到生效上限，但个人上限还在：取出来显示「原上限（停用中）」
+    kept = {}
+    if live_synced and any(it.get("kiro_user_id") not in live for it in items):
+        try:
+            kept = pool.user_limit_map(force=force)
+        except Exception:  # noqa: BLE001 - 拿不到就按原样显示
+            kept = {}
     out = []
     for it in items:
         uid = it.get("kiro_user_id", "")
@@ -138,6 +146,9 @@ def list_accounts(force: bool = False, _: CurrentUser = Depends(require_admin)):
             limit, scope = (eff["limit"], eff["scope"]) if eff else (None, "NONE")
         else:
             limit, scope = None, None
+        suspended = live_synced and lv is None and uid in kept
+        if suspended:
+            limit, scope = kept[uid], "USER"
         month_credits = mu["credits"] if mu else (0.0 if month_available else None)
         snap_limit = it.get("usage_limit")
         out.append({
@@ -157,6 +168,7 @@ def list_accounts(force: bool = False, _: CurrentUser = Depends(require_admin)):
             # 生效上限
             "limit": limit,
             "limit_scope": scope,
+            "limit_suspended": suspended,  # True = 已停用，limit 是保留着的个人上限，恢复后生效
             "limit_used_pct": (round(month_credits / limit * 100, 1)
                                if month_credits is not None and limit else None),
             # 用量（None = 无数据 / 未配置；0 = 有数据但未使用）
@@ -239,6 +251,22 @@ def list_limits(force: bool = False, _: CurrentUser = Depends(require_admin)):
         raise HTTPException(502, f"查询上限失败: {exc}")
 
 
+def _limit_value(v):
+    """limit_set 审计里的 from / to 统一成数字或「无」。
+
+    USER 级的 before 是 effective_limit 返回的 dict（取其中的 limit），POOL 级是数字；None = 无上限 / 删除。
+    查询失败时 before 是 "?"，原样保留。
+    """
+    if isinstance(v, dict):
+        v = v.get("limit")
+    if v is None:
+        return "无"
+    if v == "?":
+        return v
+    f = float(v)
+    return int(f) if f.is_integer() else Decimal(str(f))  # DynamoDB 不收 float
+
+
 @router.post("/limits")
 def set_limit(body: LimitSetIn, admin: CurrentUser = Depends(require_admin)):
     """管理员直接设置 / 删除上限（即时生效，落 requests 表审计）。
@@ -274,7 +302,7 @@ def set_limit(body: LimitSetIn, admin: CurrentUser = Depends(require_admin)):
         status=RS.EXECUTED, reviewer_open_id=admin.open_id,
         kiro_user_id=body.scope_id if body.scope == "USER" else "",
         payload={"scope": body.scope, "username": acct.kiro_username if acct else "",
-                 "from": str(before), "to": "删除" if body.usage_limit is None else str(body.usage_limit)},
+                 "from": _limit_value(before), "to": _limit_value(body.usage_limit)},
         result={"ok": True},
     ))
     return {"scope": body.scope, "scope_id": body.scope_id, "usage_limit": body.usage_limit}
@@ -432,9 +460,23 @@ def feishu_users(_: CurrentUser = Depends(require_admin)):
     return _known_feishu_users()
 
 
+def _audit_mapping(admin: CurrentUser, rtype: str, m, source: str) -> None:
+    """绑定 / 解绑落 requests 表审计（与 limit_set 一样是即时执行的纯审计记录）。"""
+    from app import request_store as RS
+
+    RS.RequestStore().create(RS.Request(
+        user_open_id=admin.open_id, user_name=admin.name, type=rtype,
+        status=RS.EXECUTED, reviewer_open_id=admin.open_id, kiro_user_id=m.kiro_user_id,
+        payload={"username": m.kiro_username, "feishu_open_id": m.feishu_open_id,
+                 "feishu_name": m.feishu_name, "source": source},
+        result={"ok": True},
+    ))
+
+
 @router.post("/unlinked/link")
-def link_unlinked(body: ImportLinkIn, _: CurrentUser = Depends(require_admin)):
-    """存量导入③：确认绑定。用户名/邮箱从 IDC 自动补全，主/副自动判定。"""
+def link_unlinked(body: ImportLinkIn, admin: CurrentUser = Depends(require_admin)):
+    """存量导入③：确认绑定。用户名/邮箱从 IDC 自动补全，主/副自动判定。写一条 link 审计。"""
+    from app import request_store as RS
     from app.resolver import ImportService
 
     try:
@@ -445,11 +487,13 @@ def link_unlinked(body: ImportLinkIn, _: CurrentUser = Depends(require_admin)):
         )
     except Exception as exc:
         raise HTTPException(400, f"绑定失败: {exc}")
+    _audit_mapping(admin, RS.LINK, m, "import")
     return m.__dict__
 
 
 @router.post("/link")
-def manual_link(body: ManualLinkIn, _: CurrentUser = Depends(require_admin)):
+def manual_link(body: ManualLinkIn, admin: CurrentUser = Depends(require_admin)):
+    from app import request_store as RS
     from app.resolver import AccountAlreadyLinked, Resolver
     try:
         m = Resolver().manual_link(
@@ -459,10 +503,19 @@ def manual_link(body: ManualLinkIn, _: CurrentUser = Depends(require_admin)):
         )
     except AccountAlreadyLinked as exc:
         raise HTTPException(400, str(exc))
+    _audit_mapping(admin, RS.LINK, m, "manual")
     return m.__dict__
 
 
 @router.delete("/mappings/{kiro_user_id}")
-def unlink(kiro_user_id: str, _: CurrentUser = Depends(require_admin)):
-    MappingStore().delete(kiro_user_id)
+def unlink(kiro_user_id: str, admin: CurrentUser = Depends(require_admin)):
+    """解绑 = 只删映射：不动 IDC 用户、不动积分池和上限；账号回到「存量导入」的游离列表。写一条 unlink 审计。"""
+    from app import request_store as RS
+
+    store = MappingStore()
+    m = store.get(kiro_user_id)
+    if not m:
+        raise HTTPException(404, "映射不存在（可能已解绑）")
+    store.delete(kiro_user_id)
+    _audit_mapping(admin, RS.UNLINK, m, "admin")
     return {"deleted": kiro_user_id}

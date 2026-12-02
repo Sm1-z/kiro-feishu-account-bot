@@ -1,0 +1,117 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "IdentityCenterUsedByCode",
+      "Effect": "Allow",
+      "Action": [
+        "identitystore:CreateUser",
+        "identitystore:DescribeUser",
+        "identitystore:GetUserId",
+        "identitystore:ListUsers",
+        "identitystore:DeleteUser",
+        "identitystore:CreateGroup",
+        "identitystore:CreateGroupMembership",
+        "identitystore:GetGroupId",
+        "identitystore:ListGroups",
+        "sso:ListInstances",
+        "sso-directory:UpdatePassword",
+        "sts:GetCallerIdentity",
+        "sso:DescribeInstance",
+        "sso:CreateApplicationAssignment",
+        "sso:DeleteApplicationAssignment",
+        "sso:ListApplicationAssignments"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KiroCreditPoolConsoleActions",
+      "Effect": "Allow",
+      "Action": [
+        "q:CreateAssignment",
+        "q:DeleteAssignment",
+        "q:AssignSeats",
+        "q:SetUsageLimit",
+        "q:ListCreditPurchases",
+        "q:GetPaymentModelEligibility",
+        "codewhisperer:ListProfiles",
+        "q:ListAssignments",
+        "q:ListUsageLimits"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KiroCreditPoolSubscriptionActions",
+      "Effect": "Allow",
+      "Action": [
+        "user-subscriptions:SetUsageLimit",
+        "user-subscriptions:GetEffectiveUsageLimit",
+        "user-subscriptions:ListUsageLimits",
+        "user-subscriptions:ListEntitlements",
+        "user-subscriptions:ListSeatAssignments",
+        "user-subscriptions:ListClaimAddOns"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DynamoDBMappingTable",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:BatchGetItem",
+        "dynamodb:BatchWriteItem"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:*:*:table/kiro-account-mapping",
+        "arn:aws:dynamodb:*:*:table/kiro-account-mapping/index/*",
+        "arn:aws:dynamodb:*:*:table/kiro-account-mapping-requests",
+        "arn:aws:dynamodb:*:*:table/kiro-account-mapping-requests/index/*"
+      ]
+    },
+    {
+      "Sid": "KiroQuotaRead",
+      "Effect": "Allow",
+      "Action": [
+        "servicequotas:GetServiceQuota",
+        "servicequotas:GetAWSDefaultServiceQuota"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KiroUsageAnalyticsRead",
+      "Effect": "Allow",
+      "Action": [
+        "athena:StartQueryExecution",
+        "athena:GetQueryExecution",
+        "athena:GetQueryResults",
+        "athena:StopQueryExecution",
+        "glue:GetTable",
+        "glue:GetTables",
+        "glue:GetDatabase",
+        "glue:GetPartitions"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "KiroUsageAnalyticsS3",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:GetBucketLocation",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kiro-user-activity-*",
+        "arn:aws:s3:::kiro-user-activity-*/*",
+        "arn:aws:s3:::kiro-user-report-dashboard-athena-results-*",
+        "arn:aws:s3:::kiro-user-report-dashboard-athena-results-*/*"
+      ]
+    }
+  ]
+}

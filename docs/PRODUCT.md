@@ -113,7 +113,7 @@
 | 项 | 做法 |
 |----|------|
 | 凭证 | 全程 IAM Role（EC2 Instance Profile / ECS Task Role / EKS IRSA），代码层无任何 AK/SK 读取路径 |
-| 权限 | 运行角色策略随仓库提供（`infra/iam-policy.json`） |
+| 权限 | 运行角色策略随仓库提供：`infra/iam-policy-least-privilege.json`（最小权限，生产推荐）和 `infra/iam-policy.json`（按 namespace 放宽，快速验证用） |
 | 网络 | 飞书回调走 WS 长连接，**无需公网入站**；服务只监听 127.0.0.1，对外经 HTTPS 反向代理 / ALB，安全组限制来源 |
 | 认证 | 飞书 OAuth（state 写入 HttpOnly cookie 并在回调校验，防登录 CSRF）+ JWT；JWT 密钥缺失或少于 32 字符即拒绝服务；登录 token 走 URL fragment，不进服务器日志 |
 | 授权 | 管理员白名单（open_id 列表）；所有管理接口按管理员校验 |

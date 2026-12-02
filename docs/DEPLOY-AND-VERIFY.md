@@ -24,6 +24,7 @@
 | EC2 上 `pip install` 失败，或启动报 `TypeError: unsupported operand type(s) for \|` | Amazon Linux 2023 自带的 `python3` 是 3.9，代码需要 3.10+ | 装 `python3.12`（`infra/ec2/user-data.sh` 已处理） |
 | 卡片回调时好时坏，部分点击没反应 | 同一个飞书应用同时有两个 bot 在线（例如本地 + 云上），回调会随机分给其中一个 | 同一时间只保留一个实例在线 |
 | EC2 上服务起不来，日志里取 .env 报 AccessDenied | 实例角色缺 `ssm:GetParameter` / `kms:Decrypt` | 附加 `infra/iam-policy-ssm-env.json`（替换 REGION / ACCOUNT_ID） |
+| 用最小权限策略后，入池、设上限报「Your account is not authorized to make this call.」，或账号页只显示快照 | Kiro 控制面以调用者身份调用的 IAM Identity Center / user-subscriptions 接口缺权限 | 在 CloudTrail Event history 里找这个角色被拒的 eventName，补上对应 action；改完等 2 分钟再试（见 1.2 节） |
 
 ---
 
@@ -47,11 +48,21 @@ python infra/create_table.py         # 建 kiro-account-mapping 与 kiro-account
 - [ ] 验证：两张表都在目标 Region，状态 ACTIVE
 
 ### 1.2 IAM Role
-- [ ] 给运行载体绑定 IAM Role，附加 `infra/iam-policy.json`
+- [ ] 给运行载体绑定 IAM Role，附加运行权限策略。两份任选其一：
+  - `infra/iam-policy-least-privilege.json`（**推荐用于生产**）：53 个具体 action，不含任何通配符 action。已在后付积分池上实测，覆盖开通、加组、入池、设置和删除上限、停用、恢复、回收、积分池总览和账号总览。
+  - `infra/iam-policy.json`：按 namespace 放宽（`sso:*`、`identitystore:*`、`q:*`、`user-subscriptions:*` 等），适合快速验证。这台机器一旦被攻破，攻击者就拿到了 IAM Identity Center 的全部权限，比如建权限集、给任意账号分配管理员。
 - [ ] 验证：载体上 `aws sts get-caller-identity` 返回的是 Role，不是长期 AK/SK
 
-> ⚠️ 积分池接口（`q:CreateAssignment` / `q:AssignSeats` / `q:SetUsageLimit` 等）会由 Kiro 控制面用调用者的身份继续调用 user-subscriptions / IAM Identity Center，
-> 逐个补 action 很难补全，策略里按 namespace 放宽了这组权限。
+> ⚠️ 积分池接口（`q:CreateAssignment` / `q:AssignSeats` / `q:SetUsageLimit` 等）由 Kiro 控制面处理，控制面会用调用者的身份继续调用 IAM Identity Center 和 user-subscriptions。
+> 所以只按 kiro.dev IAM 页列的 action 授权是不够的。实测还需要以下 7 个：
+> `sso:CreateApplicationAssignment`、`sso:DeleteApplicationAssignment`、`sso:DescribeInstance`、`sso:ListApplicationAssignments`、
+> `q:ListAssignments`、`q:ListUsageLimits`、`user-subscriptions:ListClaimAddOns`。最小权限策略里已经包含这 7 个。
+>
+> 使用最小权限策略时要注意：
+> - **缺权限时错误信息看不出缺的是哪个 action。** 服务只会返回「Your account is not authorized to make this call.」，账号页还会悄悄退回显示映射表快照。排查要靠 CloudTrail：在 Event history 里按「Error code = AccessDenied」，或者按这个角色的会话名过滤，看被拒的 eventSource 和 eventName。
+> - **策略改动生效有延迟。** 实测改完约 1.5 分钟内，仍有已授权的 action 被拒，所以改完至少等 2 分钟再验证。
+> - **以下 action 本次实测没有被调用到**，按代码保留：`q:AssignSeats`（只在预付池分配席位时调用）、`identitystore:CreateGroup`（新建分组）、Athena / Glue / S3（用量报表）。如果预付池或用量报表报 AccessDenied，按上面的方法用 CloudTrail 排查。
+> - DynamoDB 的权限已经限定到两张表。如果改了表名（`MAPPING_TABLE_NAME` 等），要同步修改 Resource。
 
 ### 1.3 积分池配置项（可选，留空自动解析）
 - `KIRO_ACCOUNT_ID`：留空用 STS 解析
@@ -147,7 +158,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000   # 只监听本机
    ```bash
    aws ssm put-parameter --name /kiro-pool-bot/env --type SecureString --value file://.env
    ```
-2. **实例角色**：信任 `ec2.amazonaws.com`；附加 `infra/iam-policy.json`（运行权限）、`infra/iam-policy-ssm-env.json`（读上面的参数，替换 REGION / ACCOUNT_ID）、
+2. **实例角色**：信任 `ec2.amazonaws.com`；附加 `infra/iam-policy-least-privilege.json`（运行权限，生产推荐；快速验证可用 `infra/iam-policy.json`，见 1.2 节）、`infra/iam-policy-ssm-env.json`（读上面的参数，替换 REGION / ACCOUNT_ID）、
    托管策略 `AmazonSSMManagedInstanceCore`（SSM 运维与端口转发）；建 instance profile
 3. **安全组**：不加任何入站规则（出站默认全开：飞书长连接、Kiro / AWS API、拉代码与依赖）
 4. **启动实例**：
